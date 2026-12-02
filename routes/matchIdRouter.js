@@ -3,19 +3,26 @@ const router = express.Router();
 
 const matchIdController = require('../controllers/MatchIdController');
 const authenticateToken = require('../helpers/authToken');
+const newUserGate = require('../helpers/newUserGate');
 
 router.use(express.json());
 
 // Apply authenticateToken middleware
 router.use(authenticateToken);
 
+// New-user gate: Match ID and Transfer are closed for the first 24 hours and until an admin has approved or added a
+// deposit (services/newUserGateService.js). Put newUserGate on every route that CREATES a Match ID or Transfer
+// request, and only on those: cancelling, history, the site list and support chat stay open to a locked user.
+// tests/newUserGate.test.js fails if another route starts creating these requests without the gate.
+router.get('/access', matchIdController.matchIdAccess);
+
 // Demo Page
 router.get('/demo-sites', matchIdController.demoSitesListing);
-router.post('/get-id', matchIdController.createMatchIdRequest);
+router.post('/get-id', newUserGate, matchIdController.createMatchIdRequest);
 
 // My ID Page
 router.get('/my-ids', matchIdController.myMatchIds);
-router.post('/transfer-req', matchIdController.createTransferReq);
+router.post('/transfer-req', newUserGate, matchIdController.createTransferReq);
 
 // Support Chat Page
 router.get('/support-chats', matchIdController.supportChatsListing);
