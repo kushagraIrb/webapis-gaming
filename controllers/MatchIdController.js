@@ -2,8 +2,27 @@ const { parsePaging } = require('../helpers/paging');
 const { logger } = require('../logger');
 const matchIdService = require('../services/matchIdService');
 const walletModel = require('../models/walletModel');
+const NewUserGateService = require('../services/newUserGateService');
 
 class MatchIdController {
+    // Tells the website whether this user may use Match ID and Transfer right now (new-user gate). Read only and not
+    // gated itself, so a locked user can always find out why and when it opens.
+    async matchIdAccess(req, res) {
+        try {
+            const access = await NewUserGateService.getAccess(req.user_id);
+            return res.status(200).send({
+                status: true,
+                data: NewUserGateService.toPublic(access)
+            });
+        } catch (error) {
+            logger.error(`Error in matchIdAccess: ${error.message}`);
+            return res.status(500).send({
+                status: false,
+                message: 'An error occurred while checking Match ID access'
+            });
+        }
+    }
+
     // Fetch demo sites
     async demoSitesListing(req, res) {
         try {
