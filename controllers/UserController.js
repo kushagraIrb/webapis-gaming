@@ -10,6 +10,7 @@ const EmailSetup = require('../services/emailSetupService');
 const authLog = require('../models/authLogModel');
 const TotpService = require('../services/totpService');
 const LoginBlock = require('../services/loginBlockService');
+const passwordRules = require('../helpers/passwordRules');
 const bcrypt = require('bcrypt');
 
 // Registration must not fail after the account exists, so a problem here is only logged.
@@ -579,10 +580,10 @@ class UserController {
                 return res.status(400).json({ errors: errors.array() });
             }
 
-            const { password } = req.body;
+            const { password, current_password } = req.body;
             const user_id  = req.user_id;
 
-            const response = await userService.changeUserPassword(password, user_id, req);
+            const response = await userService.changeUserPassword(password, user_id, req, current_password);
 
             return res.status(200).send({ msg: 'Password updated successfully', response });
         } catch (error) {
@@ -593,7 +594,8 @@ class UserController {
             }
     
             return res.status(statusCode).send({
-                msg: error.message || 'Something went wrong'
+                msg: error.message || 'Something went wrong',
+                ...(error.blockedUntil && { blockedUntil: error.blockedUntil })
             });
         }
     }
@@ -769,6 +771,12 @@ class UserController {
 
             if (newPass !== conPass) {
               return res.status(400).json({ msg: 'Passwords do not match.' });
+            }
+
+            // The new password follows the same four rules as registration and Change Password. A weak one is
+            // refused before the link is used, so the same link still works for the next try.
+            if (!passwordRules.isValid(newPass)) {
+                return res.status(400).json({ msg: passwordRules.MESSAGE });
             }
 
             const updateResult = await userService.forgotUserPassword(newPass, token);

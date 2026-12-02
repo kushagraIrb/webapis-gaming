@@ -2,7 +2,7 @@ const crypto = require('crypto');
 const userModel = require('../models/userModel');
 const emailVerifyModel = require('../models/emailVerifyModel');
 const DeviceTrust = require('./deviceTrustService');
-const sendMail = require('../helpers/sendMail');
+const { deliverOtp } = require('../helpers/otpDelivery');
 const { clientIp } = require('../helpers/clientInfo');
 const { logger } = require('../logger');
 
@@ -10,7 +10,7 @@ const { logger } = require('../logger');
 // can log in, change their bank accounts or withdraw. The code goes to the NEW address, is 6 digits,
 // valid 10 minutes, 5 guesses (counted atomically), 3 resends 60 seconds apart, single use, and the
 // email is only saved after the right code. The code is kept in the existing otp_verified table
-// (purpose 'email_setup'), as the bank account codes are. Every change is written to tbl_user_email_log.
+// (purpose 'email_setup'), as the bank account codes are. Every change is written to tbl_user_email_pwd_log.
 //
 // Switched on with EMAIL_REQUIRED_ENABLED=true (needs sql/20261127-email-required.sql). Off = nothing here
 // changes how anything works.
@@ -126,7 +126,7 @@ class EmailSetupService {
                 <p style="color: #666; font-size: 13px;">IP address: ${escapeHtml(ip || 'Unknown')}</p>
                 <p style="color: #666; font-size: 13px;">If you did not ask for this, ignore this email.</p>
             </div>`;
-        Promise.resolve(sendMail(email, 'Gaming Helper Online - Verify your email', content))
+        Promise.resolve(deliverOtp({ kind: 'email setup code', to: email, subject: 'Gaming Helper Online - Verify your email', html: content, code: otp }))
             .catch((error) => logger.error(`Email verification mail could not be sent: ${error.message}`));
     }
 }
