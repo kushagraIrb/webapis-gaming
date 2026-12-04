@@ -10,9 +10,9 @@ const db = require('../config/database');
 const FORMAT = 'YYYY-MM-DD HH:mm:ss';
 const ist = (addMinutes = 0) => moment().tz('Asia/Kolkata').add(addMinutes, 'minutes').format(FORMAT);
 
-// Only these failures count: a wrong password, or a phone that has no account. A refused blocked account,
+// Only a wrong password counts. A phone that has no account (usually a typing slip), a refused blocked account,
 // a wrong emailed code and a blocked attempt itself do not.
-const COUNTED_REASONS = ['wrong_password', 'unknown_phone'];
+const COUNTED_REASONS = ['wrong_password'];
 
 class LoginBlockModel {
     static now() {
@@ -55,16 +55,23 @@ class LoginBlockModel {
     }
 
     // The counted failed attempts from this IP since `since`: how many, and which phones were typed.
+    // The same phone sending the same wrong password again (a saved password the phone fills in again, a slip
+    // of the finger) counts once: the password is told apart by the short fingerprint kept in `details`
+    // (LoginBlockService.passwordFingerprint). A row without a fingerprint (written before this, or when no
+    // secret is set) counts by itself, as it always did.
     static async recentFailures(ip, since) {
         const [rows] = await db.promise().query(
-            `SELECT phone_entered FROM tbl_auth_activity_log
+            `SELECT id, phone_entered, details FROM tbl_auth_activity_log
              WHERE ip_address = ? AND event_type = 'login' AND status = 'failed' AND auth_method = 'password'
                AND fail_reason IN (?) AND created_at > ?
              ORDER BY id DESC LIMIT 100`,
             [ip, COUNTED_REASONS, since]
         );
         const phones = [...new Set(rows.map((row) => row.phone_entered).filter(Boolean))];
-        return { count: rows.length, phones };
+        const attempts = new Set(rows.map((row) => (
+            row.details && String(row.details).startsWith('pw:') ? `${row.phone_entered}|${row.details}` : `row:${row.id}`
+        )));
+        return { count: attempts.size, phones };
     }
 
     // The accounts behind the phones that were typed (a phone with no account has nothing to block).
