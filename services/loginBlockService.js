@@ -1,11 +1,13 @@
+const crypto = require('crypto');
 const moment = require('moment-timezone');
 const loginBlockModel = require('../models/loginBlockModel');
 const { trustedClientIp } = require('../helpers/trustedIp');
 const { logger } = require('../logger');
 
-// The login block. 5 wrong-password or unknown-phone logins from one IP within 5 minutes block that IP (the
-// whole site) and every existing phone number tried from it, for 1 hour. An admin can unblock early. The
-// numbers are fixed here on purpose: there is no switch for them in the .env.
+// The login block. 5 wrong-password logins from one IP within 5 minutes block that IP (the whole site) and
+// every existing phone number tried from it, for 1 hour. A phone that has no account does not count, and the same
+// wrong password sent again for the same phone counts once. An admin can unblock early. The numbers are fixed
+// here on purpose: there is no switch for them in the .env.
 //
 // Two safety rules:
 //   * An IP is only counted and blocked when it cannot have been faked (helpers/trustedIp.js). Otherwise
@@ -76,6 +78,16 @@ class LoginBlockService {
             this.failOpen(error);
             return null;
         }
+    }
+
+    // A short keyed fingerprint of the password typed for a phone, kept with the failed attempt so a repeat of the
+    // same wrong password can be told from a new guess. It is a keyed hash: the password cannot be read back from it
+    // and the password itself is never stored. Null when there is no secret to key it with (the attempt then counts
+    // by itself, as before).
+    static passwordFingerprint(phone, password) {
+        const secret = process.env.JWT_SECRET;
+        if (!secret || password === undefined || password === null || password === '') return null;
+        return 'pw:' + crypto.createHmac('sha256', secret).update(`${phone}|${password}`).digest('hex').slice(0, 16);
     }
 
     // Call right AFTER a counted failed attempt was written to the activity log. Returns { block, attemptsLeft }:

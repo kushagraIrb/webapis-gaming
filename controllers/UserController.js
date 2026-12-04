@@ -379,7 +379,12 @@ class UserController {
             if (statusCode !== 500) {
                 const reason = req.authFailReason || apiResponseMsg;
                 if (LoginBlock.COUNTED_REASONS.includes(reason)) {
-                    await authLog.recordFailureNow(req, { method: 'password', reason, phone });
+                    await authLog.recordFailureNow(req, {
+                        method: 'password',
+                        reason,
+                        phone,
+                        details: LoginBlock.passwordFingerprint(phone, password)
+                    });
                     ({ block: newBlock, attemptsLeft } = await LoginBlock.afterFailedAttempt(req));
                 } else {
                     authLog.recordFailure(req, { method: 'password', reason, phone });
