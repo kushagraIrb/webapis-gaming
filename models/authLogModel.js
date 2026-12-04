@@ -47,8 +47,9 @@ class AuthLogModel {
     // A failed password login that counts towards the login block (sql/20261128-login-block.sql). The caller
     // WAITS for it, so the next attempt already sees this one, and it is never skipped by the per-IP
     // write limit above: the block is decided from these rows.
-    static recordFailureNow(req, { method = 'password', reason, phone = null, userId = null }) {
-        return this.write(req, { userId, eventType: 'login', method, status: 'failed', reason, phone, details: null });
+    // details: the short password fingerprint, so the same wrong password sent again can be counted once.
+    static recordFailureNow(req, { method = 'password', reason, phone = null, userId = null, details = null }) {
+        return this.write(req, { userId, eventType: 'login', method, status: 'failed', reason, phone, details });
     }
 
     // Never throws: a logging problem must never stop a login. Callers that do not need the row to exist
