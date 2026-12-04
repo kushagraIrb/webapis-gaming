@@ -1,5 +1,5 @@
-// Login block: 5 wrong-password / unknown-phone logins from one IP within 5 minutes block that IP and the
-// phones tried from it for 1 hour.
+// Login block: 5 wrong-password logins from one IP within 5 minutes block that IP and the phones tried from it for
+// 1 hour. A phone with no account does not count, and the same wrong password sent again for the same phone counts once.
 //
 // Run with:  node --test tests/loginBlock.test.js
 //
@@ -32,6 +32,9 @@ const { MAX_ATTEMPTS } = require('../services/loginBlockService');
 
 const PASSWORD = 'Test@12345';
 const WRONG = 'Wrong@12345';
+// Every wrong try a test makes is a different wrong password, because the same one sent again counts once.
+let wrongCounter = 0;
+const nextWrong = () => `Wrong@${++wrongCounter}Aa`;
 const istNow = () => moment().tz('Asia/Kolkata').format('YYYY-MM-DD HH:mm:ss');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -94,7 +97,7 @@ async function makeUser(overrides = {}) {
 }
 
 // A visitor from `ip`, as the reverse proxy would pass it on.
-const login = async (ip, phone, password = WRONG, extra = {}) => {
+const login = async (ip, phone, password = nextWrong(), extra = {}) => {
   ips.add(ip);
   const res = await fetch(`${base}/login`, {
     method: 'POST',
@@ -167,8 +170,8 @@ test('every existing phone tried from the IP is blocked; a phone with no account
   const a = await makeUser();
   const b = await makeUser();
   const ip = nextIp();
-  const phones = [a.phone, '5000000000' /* no account */, b.phone];
-  for (let i = 0; i < MAX_ATTEMPTS - 1; i++) await login(ip, phones[i % phones.length]);
+  await login(ip, '5000000000'); // no account: tried from the same IP, but it is not counted
+  for (let i = 0; i < MAX_ATTEMPTS - 1; i++) await login(ip, i % 2 ? a.phone : b.phone);
   const last = await login(ip, b.phone);
   assert.strictEqual(last.status, 429);
 
@@ -178,11 +181,53 @@ test('every existing phone tried from the IP is blocked; a phone with no account
   assert.strictEqual((await blockRows(ip)).length, 1);
 });
 
-test('unknown phones count too: the allowed number of them blocks the IP', async () => {
+test('a phone with no account is not counted: any number of them never blocks, and shows no countdown', async () => {
+  const user = await makeUser();
   const ip = nextIp();
-  for (let i = 1; i < MAX_ATTEMPTS; i++) assert.strictEqual((await login(ip, '500000000' + i)).status, 401, 'try ' + i);
-  assert.strictEqual((await login(ip, '5000000009')).status, 429);
-  assert.strictEqual((await blockRows(ip)).length, 1);
+  for (let i = 1; i <= MAX_ATTEMPTS * 3; i++) {
+    const res = await login(ip, '500000' + String(1000 + i));
+    assert.strictEqual(res.status, 401, 'try ' + i);
+    assert.strictEqual(res.body.attemptsLeft, undefined, 'no countdown for a number nobody owns');
+  }
+  assert.strictEqual((await blockRows(ip)).length, 0, 'nothing is blocked');
+
+  const first = await login(ip, user.phone);
+  assert.strictEqual(first.status, 401);
+  assert.strictEqual(first.body.attemptsLeft, MAX_ATTEMPTS - 1, 'a real wrong password still has all its tries');
+});
+
+test('the same wrong password sent again for the same phone counts once; new guesses still block', async () => {
+  const user = await makeUser();
+  const ip = nextIp();
+  for (let i = 0; i < 8; i++) {
+    const res = await login(ip, user.phone, 'Saved@Old1');
+    assert.strictEqual(res.status, 401, 'repeat ' + i);
+    assert.strictEqual(res.body.attemptsLeft, MAX_ATTEMPTS - 1, 'the repeats use one try in all');
+  }
+  assert.strictEqual((await blockRows(ip)).length, 0, 'not blocked by repeats of one password');
+
+  // The fingerprint is kept, never the password.
+  const [rows] = await db.query("SELECT details FROM tbl_auth_activity_log WHERE ip_address = ? AND status = 'failed'", [ip]);
+  assert.ok(rows.length >= 8);
+  for (const row of rows) {
+    assert.match(row.details, /^pw:[0-9a-f]{16}$/);
+    assert.ok(!String(row.details).includes('Saved@Old1'));
+  }
+
+  for (let n = 2; n < MAX_ATTEMPTS; n++) {
+    const res = await login(ip, user.phone);
+    assert.strictEqual(res.status, 401, 'new guess ' + n);
+    assert.strictEqual(res.body.attemptsLeft, MAX_ATTEMPTS - n);
+  }
+  assert.strictEqual((await login(ip, user.phone)).status, 429, 'the allowed number of different passwords blocks');
+});
+
+test('the same wrong password on different phones counts once for each phone', async () => {
+  const ip = nextIp();
+  const people = [];
+  for (let i = 0; i < MAX_ATTEMPTS; i++) people.push(await makeUser());
+  for (let i = 0; i < MAX_ATTEMPTS - 1; i++) assert.strictEqual((await login(ip, people[i].phone, 'Spray@Same1')).status, 401);
+  assert.strictEqual((await login(ip, people[MAX_ATTEMPTS - 1].phone, 'Spray@Same1')).status, 429, 'one password tried on many phones is still a block');
 });
 
 test('a correct login resets the count', async () => {
@@ -241,7 +286,7 @@ test('a direct visitor cannot move the block onto someone else by faking CF-Conn
   const attacker = nextIp();
   const victim = nextIp();
   ips.add(victim);
-  for (let i = 0; i < MAX_ATTEMPTS; i++) await login(attacker, user.phone, WRONG, { 'CF-Connecting-IP': victim });
+  for (let i = 0; i < MAX_ATTEMPTS; i++) await login(attacker, user.phone, nextWrong(), { 'CF-Connecting-IP': victim });
 
   assert.strictEqual((await blockRows(attacker)).length, 1, 'the attacker is blocked by their real address');
   assert.strictEqual((await blockRows(victim)).length, 0, 'the faked address is not');
@@ -254,7 +299,7 @@ test('behind Cloudflare the visitor is told apart from the Cloudflare edge', asy
   const visitorA = nextIp();
   const visitorB = nextIp();
   ips.add(edge);
-  for (let i = 0; i < MAX_ATTEMPTS; i++) await login(edge, user.phone, WRONG, { 'CF-Connecting-IP': visitorA });
+  for (let i = 0; i < MAX_ATTEMPTS; i++) await login(edge, user.phone, nextWrong(), { 'CF-Connecting-IP': visitorA });
 
   assert.strictEqual((await blockRows(visitorA)).length, 1);
   assert.strictEqual((await blockRows(edge)).length, 0, 'the Cloudflare edge itself is never blocked');
@@ -349,7 +394,7 @@ test('behind Cloudflare with only X-Forwarded-For: the visitor is blocked and co
     const res = await fetch(`${base}/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...headers },
-      body: JSON.stringify({ phone, password: WRONG }),
+      body: JSON.stringify({ phone, password: nextWrong() }),
     });
     return { status: res.status, body: await res.json().catch(() => ({})) };
   };
