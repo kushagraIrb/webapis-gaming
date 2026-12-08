@@ -695,10 +695,10 @@ class UserController {
                 });
             }
 
-            const response = await userService.addAccount(userId, accountData);
+            const response = await userService.addAccount(userId, accountData, req);
             AccountOtp.completed(req, userId, AccountOtp.PURPOSES.ADD, { acId: response.acId, hint });
 
-            return res.status(200).send({ status: response.status });
+            return res.status(200).send({ status: response.status, ...(response.pendingReview && { pendingReview: true }) });
         } catch (error) {
             const statusCode = error.statusCode || 500;
 

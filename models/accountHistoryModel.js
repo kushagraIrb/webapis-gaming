@@ -1,5 +1,13 @@
 const db = require('../config/database');
 const primaryLock = require('../helpers/primaryLock');
+const payoutLimit = require('../helpers/payoutChangeLimit');
+
+// An account added over the payout change limit cannot be made primary until an admin approves it.
+const notApprovedError = () => {
+    const err = new Error('This account is waiting for review and cannot be made primary yet.');
+    err.statusCode = 400;
+    return err;
+};
 
 class AccountHistoryModel {
     // Fetch deposit history for a user with pagination
@@ -8,7 +16,8 @@ class AccountHistoryModel {
         const lockColumn = (await primaryLock.columnReady())
             ? ', IF(primary_allowed_at > NOW(), CEIL(TIMESTAMPDIFF(SECOND, NOW(), primary_allowed_at) / 60), NULL) AS primary_unlock_minutes'
             : '';
-        let query = `SELECT ac_holder_name,account_number,ifsc,bank_name,account_type,pan_number,addhar_number,upi_id,phone_pay,g_pay,paytm,ac_id, primary_account${lockColumn} FROM tbl_user_account WHERE is_soft_deleted = 0 AND user_id = ? ORDER BY ac_id DESC`;
+        const reviewColumn = (await payoutLimit.ready()) ? ', review_status' : '';
+        let query = `SELECT ac_holder_name,account_number,ifsc,bank_name,account_type,pan_number,addhar_number,upi_id,phone_pay,g_pay,paytm,ac_id, primary_account${lockColumn}${reviewColumn} FROM tbl_user_account WHERE is_soft_deleted = 0 AND user_id = ? ORDER BY ac_id DESC`;
 
         // Add pagination if required
         if (perPage !== null && start !== null) {
@@ -46,8 +55,9 @@ class AccountHistoryModel {
 
             // The account must be one of the caller's own, still-active accounts.
             const lockOn = await primaryLock.columnReady();
+            const reviewOn = await payoutLimit.ready();
             const [own] = await connection.query(
-                `SELECT ac_id${lockOn ? ', GREATEST(0, TIMESTAMPDIFF(SECOND, NOW(), primary_allowed_at)) AS lock_seconds' : ''}
+                `SELECT ac_id${lockOn ? ', GREATEST(0, TIMESTAMPDIFF(SECOND, NOW(), primary_allowed_at)) AS lock_seconds' : ''}${reviewOn ? ', review_status' : ''}
                  FROM tbl_user_account
                  WHERE user_id = ? AND ac_id = ? AND (is_soft_deleted = 0 OR is_soft_deleted IS NULL)
                  FOR UPDATE`,
@@ -55,6 +65,9 @@ class AccountHistoryModel {
             );
             if (!own.length) {
                 throw fail('Account not found.', 404);
+            }
+            if (reviewOn && own[0].review_status && own[0].review_status !== 'approved') {
+                throw notApprovedError();
             }
             if (lockOn && own[0].lock_seconds > 0) {
                 throw primaryLock.lockedError(own[0].lock_seconds);
@@ -91,6 +104,15 @@ class AccountHistoryModel {
     }
 
 
+    // The user's current primary account id (null when there is none).
+    static async getPrimaryAccountId(userId) {
+        const [rows] = await db.promise().query(
+            'SELECT ac_id FROM tbl_user_account WHERE user_id = ? AND primary_account = 1 AND is_soft_deleted = 0 ORDER BY ac_id DESC LIMIT 1',
+            [userId]
+        );
+        return rows.length ? Number(rows[0].ac_id) : null;
+    }
+
     static async getAccountById(userId, accountId) {
         try {
             const [rows] = await db.promise().query(
@@ -126,14 +148,18 @@ class AccountHistoryModel {
         };
 
         const lockOn = await primaryLock.columnReady();
+        const reviewOn = await payoutLimit.ready();
         const [own] = await db.promise().query(
-            `SELECT ac_id${lockOn ? ', GREATEST(0, TIMESTAMPDIFF(SECOND, NOW(), primary_allowed_at)) AS lock_seconds' : ''}
+            `SELECT ac_id${lockOn ? ', GREATEST(0, TIMESTAMPDIFF(SECOND, NOW(), primary_allowed_at)) AS lock_seconds' : ''}${reviewOn ? ', review_status' : ''}
              FROM tbl_user_account
              WHERE user_id = ? AND ac_id = ? AND (is_soft_deleted = 0 OR is_soft_deleted IS NULL)`,
             [userId, accountId]
         );
         if (!own.length) {
             throw fail('Account not found.', 404);
+        }
+        if (reviewOn && own[0].review_status && own[0].review_status !== 'approved') {
+            throw notApprovedError();
         }
         if (lockOn && own[0].lock_seconds > 0) {
             throw primaryLock.lockedError(own[0].lock_seconds);
