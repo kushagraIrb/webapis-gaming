@@ -3,6 +3,7 @@ const { logger } = require('../logger');
 const accountHistoryService = require('../services/accountHistoryService');
 const accountHistoryModel = require('../models/accountHistoryModel');
 const AccountOtp = require('../services/accountOtpService');
+const payoutLimit = require('../helpers/payoutChangeLimit');
 
 // account_id must be a whole number. Anything else (an object or array, which the database layer
 // would expand into SQL, a negative number, text) is refused before it reaches a query.
@@ -29,11 +30,14 @@ class AccountHistoryController {
 
             // Fetch account history or count using the service
             const { accountData, totalCount } = await accountHistoryService.fetchAccountHistory(userId, Number(page), Number(perPage));
+            // Payout changes left in the last 30 days (null until the limit's SQL is run).
+            const changeLimits = await payoutLimit.usage(userId).catch(() => null);
 
             return res.status(200).send({
                 status: true,
                 data: accountData,
                 count: totalCount,
+                changeLimits,
                 currentPage: Number(page),
                 perPage: Number(perPage),
                 totalPages: Math.ceil(totalCount / perPage),
@@ -77,14 +81,22 @@ class AccountHistoryController {
             const hint = await AccountOtp.hintFor(AccountOtp.PURPOSES.PRIMARY, userId, payload);
             const gate = await AccountOtp.gateAction(req, userId, AccountOtp.PURPOSES.PRIMARY, payload, {
                 hint,
-                precheck: () => accountHistoryModel.assertCanMakePrimary(userId, account_id),
+                precheck: async () => {
+                    await accountHistoryModel.assertCanMakePrimary(userId, account_id);
+                    await accountHistoryService.assertNoWaitingPrimary(userId, account_id);
+                },
             });
             if (!gate.proceed) {
                 return otpRequiredResponse(res, gate);
             }
 
-            const result = await accountHistoryService.changePrimaryAccount(userId, account_id);
-            AccountOtp.completed(req, userId, AccountOtp.PURPOSES.PRIMARY, { acId: account_id, hint });
+            const result = await accountHistoryService.changePrimaryAccount(userId, account_id, req);
+            AccountOtp.completed(req, userId, AccountOtp.PURPOSES.PRIMARY, { acId: account_id, hint, pendingReview: !!(result && result.pendingReview) });
+
+            // Over the payout change limit the switch waits for an admin: the panel must not show it as done.
+            if (result && result.pendingReview) {
+                return res.status(200).send({ status: true, pendingReview: true, message: result.message });
+            }
 
             return res.status(200).send({
                 status: true,

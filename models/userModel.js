@@ -484,7 +484,10 @@ class UserModel {
         return rows.length > 0;
     }
 
-    static async addAccount(userId, accountData) {
+    // options.pendingReview: the user is over the payout change limit (helpers/payoutChangeLimit.js). The account is
+    // saved with review_status 'pending' and is never primary; an admin approves or rejects it.
+    static async addAccount(userId, accountData, options = {}) {
+        const pendingReview = !!options.pendingReview;
         // TEMPORARY: while SINGLE_ACCOUNT_ONLY is true, a user who already has an account
         // cannot add another. The check and the insert are one statement, so two quick
         // clicks cannot both get through. To lift the rule, set it to false (or remove the block).
@@ -525,14 +528,14 @@ class UserModel {
         const noPrimary = `NOT EXISTS (SELECT 1 FROM tbl_user_account WHERE user_id = ? AND is_soft_deleted = 0 AND primary_account = 1)`;
         const [insertResult] = await db.promise().query(
             `INSERT INTO tbl_user_account
-             (user_id, bank_name, account_number, ifsc, ac_holder_name, account_type, addhar_number, upi_id, phone_pay, g_pay, paytm, primary_account, modified${lockOn ? ', primary_allowed_at' : ''})
-             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${noPrimary}, ?${lockOn ? `, IF(${noPrimary}, NULL, DATE_ADD(NOW(), INTERVAL ${primaryLock.LOCK_HOURS} HOUR))` : ''}
+             (user_id, bank_name, account_number, ifsc, ac_holder_name, account_type, addhar_number, upi_id, phone_pay, g_pay, paytm, primary_account, modified${lockOn ? ', primary_allowed_at' : ''}${pendingReview ? ', review_status' : ''})
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${pendingReview ? '0' : noPrimary}, ?${lockOn ? `, IF(${noPrimary}, NULL, DATE_ADD(NOW(), INTERVAL ${primaryLock.LOCK_HOURS} HOUR))` : ''}${pendingReview ? ", 'pending'" : ''}
              FROM DUAL`,
             [
                 userId, accountData.bank_name, accountData.account, accountData.ifsc_code,
                 accountData.holder_name, accountData.account_type, accountData.addhar_number,
                 accountData.upi_id, accountData.phone_pay, accountData.g_pay, accountData.paytm,
-                userId, istTime,
+                ...(pendingReview ? [] : [userId]), istTime,
                 ...(lockOn ? [userId] : []),
             ]
         );
