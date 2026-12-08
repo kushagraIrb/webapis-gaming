@@ -91,7 +91,7 @@ class AccountHistoryController {
             }
 
             const result = await accountHistoryService.changePrimaryAccount(userId, account_id, req);
-            AccountOtp.completed(req, userId, AccountOtp.PURPOSES.PRIMARY, { acId: account_id, hint });
+            AccountOtp.completed(req, userId, AccountOtp.PURPOSES.PRIMARY, { acId: account_id, hint, pendingReview: !!(result && result.pendingReview) });
 
             // Over the payout change limit the switch waits for an admin: the panel must not show it as done.
             if (result && result.pendingReview) {

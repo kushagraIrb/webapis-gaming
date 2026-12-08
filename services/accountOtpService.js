@@ -222,7 +222,7 @@ class AccountOtpService {
 
     // step: 'sent' | 'failed' | 'completed'. A wrong or expired code is a failed row, the rest are
     // successes. Never throws and is not awaited: a logging problem must never stop the change.
-    static logStep(req, userId, purpose, step, { reason = null, hint = null, acId = null } = {}) {
+    static logStep(req, userId, purpose, step, { reason = null, hint = null, acId = null, pendingReview = false } = {}) {
         const text = TEXT[purpose];
         const tail = [hint, acId ? `ac_id ${acId}` : null].filter(Boolean).join(' | ');
         const withTail = (label) => (tail ? `${label} | ${tail}` : label);
@@ -237,16 +237,19 @@ class AccountOtpService {
 
         authLog.record(req, {
             userId, eventType: 'profile_update', method: 'session',
-            details: withTail(step === 'completed' ? text.logged : `${text.short}: code sent`),
+            details: withTail(step === 'completed'
+                ? (pendingReview ? `${text.short}: sent for review (over the monthly limit)` : text.logged)
+                : `${text.short}: code sent`),
         });
     }
 
     // Called after the change has been made. The log is written whether or not the code check is
-    // switched on; the alert email only goes out when it is.
-    static completed(req, userId, purpose, { acId = null, hint = null } = {}) {
-        this.logStep(req, userId, purpose, 'completed', { acId, hint });
+    // switched on; the alert email only goes out when it is. pendingReview: the change is over the payout
+    // change limit and waits for an admin, so the log and the email say so instead of "changed".
+    static completed(req, userId, purpose, { acId = null, hint = null, pendingReview = false } = {}) {
+        this.logStep(req, userId, purpose, 'completed', { acId, hint, pendingReview });
         if (this.isEnabled()) {
-            this.sendChangedAlert(req, userId, purpose, hint);
+            this.sendChangedAlert(req, userId, purpose, hint, pendingReview);
         }
     }
 
@@ -265,7 +268,7 @@ class AccountOtpService {
             .catch((error) => logger.error(`Account OTP email could not be sent: ${error.message}`));
     }
 
-    static sendChangedAlert(req, userId, purpose, hint) {
+    static sendChangedAlert(req, userId, purpose, hint, pendingReview = false) {
         (async () => {
             const [user] = await userModel.findUserById(userId);
             const email = String((user && user.email) || '').trim();
@@ -277,11 +280,11 @@ class AccountOtpService {
                 <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto;">
                     <h2>Gaming Helper Online</h2>
                     <p>Hello ${escapeHtml(user.first_name || 'there')},</p>
-                    <p>${escapeHtml(TEXT[purpose].done)}${hint ? ` (${escapeHtml(hint)})` : ''}</p>
+                    <p>${escapeHtml(pendingReview ? `A request to ${TEXT[purpose].ask} was received and sent to our team for review.` : TEXT[purpose].done)}${hint ? ` (${escapeHtml(hint)})` : ''}</p>
                     <p style="color: #444;">Time: ${escapeHtml(when)} (IST)<br>IP address: ${escapeHtml(info.ip)}<br>Browser: ${escapeHtml(info.browser)}</p>
                     <p>If this was you, no action is needed. If not, change your password immediately and contact support.</p>
                 </div>`;
-            await deliverOtp({ kind: 'bank account alert', to: email, subject: 'Your bank account was changed', html: content });
+            await deliverOtp({ kind: 'bank account alert', to: email, subject: pendingReview ? 'Your bank account change is waiting for review' : 'Your bank account was changed', html: content });
         })().catch((error) => logger.error(`Bank account alert email could not be sent: ${error.message}`));
     }
 }

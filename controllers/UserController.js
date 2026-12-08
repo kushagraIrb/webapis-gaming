@@ -696,7 +696,7 @@ class UserController {
             }
 
             const response = await userService.addAccount(userId, accountData, req);
-            AccountOtp.completed(req, userId, AccountOtp.PURPOSES.ADD, { acId: response.acId, hint });
+            AccountOtp.completed(req, userId, AccountOtp.PURPOSES.ADD, { acId: response.acId, hint, pendingReview: !!response.pendingReview });
 
             return res.status(200).send({ status: response.status, ...(response.pendingReview && { pendingReview: true }) });
         } catch (error) {
