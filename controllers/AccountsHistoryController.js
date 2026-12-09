@@ -30,7 +30,7 @@ class AccountHistoryController {
 
             // Fetch account history or count using the service
             const { accountData, totalCount } = await accountHistoryService.fetchAccountHistory(userId, Number(page), Number(perPage));
-            // Payout changes left in the last 30 days (null until the limit's SQL is run).
+            // Bank account changes left in the last 30 days (null until the limit's SQL is run).
             const changeLimits = await payoutLimit.usage(userId).catch(() => null);
 
             return res.status(200).send({
@@ -81,22 +81,14 @@ class AccountHistoryController {
             const hint = await AccountOtp.hintFor(AccountOtp.PURPOSES.PRIMARY, userId, payload);
             const gate = await AccountOtp.gateAction(req, userId, AccountOtp.PURPOSES.PRIMARY, payload, {
                 hint,
-                precheck: async () => {
-                    await accountHistoryModel.assertCanMakePrimary(userId, account_id);
-                    await accountHistoryService.assertNoWaitingPrimary(userId, account_id);
-                },
+                precheck: () => accountHistoryModel.assertCanMakePrimary(userId, account_id),
             });
             if (!gate.proceed) {
                 return otpRequiredResponse(res, gate);
             }
 
-            const result = await accountHistoryService.changePrimaryAccount(userId, account_id, req);
-            AccountOtp.completed(req, userId, AccountOtp.PURPOSES.PRIMARY, { acId: account_id, hint, pendingReview: !!(result && result.pendingReview) });
-
-            // Over the payout change limit the switch waits for an admin: the panel must not show it as done.
-            if (result && result.pendingReview) {
-                return res.status(200).send({ status: true, pendingReview: true, message: result.message });
-            }
+            const result = await accountHistoryService.changePrimaryAccount(userId, account_id);
+            AccountOtp.completed(req, userId, AccountOtp.PURPOSES.PRIMARY, { acId: account_id, hint });
 
             return res.status(200).send({
                 status: true,
@@ -161,6 +153,8 @@ class AccountHistoryController {
                         err.statusCode = 400;
                         throw err;
                     }
+                    // Over the bank account change limit: refuse before a code is sent.
+                    await payoutLimit.assertAllowed(userId, 'delete');
                 },
             });
             if (!gate.proceed) {
@@ -168,7 +162,7 @@ class AccountHistoryController {
             }
 
             // Call the service
-            const result = await accountHistoryService.softDeleteAccount(userId, account_id);
+            const result = await accountHistoryService.softDeleteAccount(userId, account_id, req);
 
             // If the service returned false, it means the account is primary
             if (result === false) {
