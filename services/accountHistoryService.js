@@ -1,6 +1,5 @@
 const accountHistoryModel = require('../models/accountHistoryModel');
 const payoutLimit = require('../helpers/payoutChangeLimit');
-const db = require('../config/database');
 
 class AccountHistoryModel {
     // Fetch account history or count for a user
@@ -17,42 +16,10 @@ class AccountHistoryModel {
         }
     }
 
-    // Change the primary account. With the payout change limit on (helpers/payoutChangeLimit.js), a user who
-    // already switched 2 times in the last 30 days gets a request for an admin instead; the current primary
-    // account stays in use until it is approved. req is only used for the IP address and browser in the log.
-    static async changePrimaryAccount(userId, accountId, req = null) {
+    // Fetch account history or count for a user
+    static async changePrimaryAccount(userId, accountId) {
         try {
-            if (!(await payoutLimit.ready())) {
-                await accountHistoryModel.changePrimaryAccount(userId, accountId);
-                return { pendingReview: false };
-            }
-
-            return await payoutLimit.withUserLock(userId, async () => {
-                const fromAcId = await accountHistoryModel.getPrimaryAccountId(userId);
-
-                // Choosing the account that is already primary changes nothing and is not counted.
-                if (fromAcId !== null && Number(fromAcId) === Number(accountId)) {
-                    await accountHistoryModel.changePrimaryAccount(userId, accountId);
-                    return { pendingReview: false };
-                }
-
-                const used = await payoutLimit.usedRecently(userId, 'primary');
-                if (used >= payoutLimit.LIMITS.primary) {
-                    if (await payoutLimit.pendingPrimary(userId)) {
-                        const err = new Error('You already have a primary account change waiting for review.');
-                        err.statusCode = 400;
-                        throw err;
-                    }
-                    // The same checks as a direct change, so only a change that could be made now is queued.
-                    await accountHistoryModel.assertCanMakePrimary(userId, accountId);
-                    await payoutLimit.log(req, { userId, acId: accountId, fromAcId, action: 'primary', status: 'pending' });
-                    return { pendingReview: true, message: payoutLimit.reviewMessage('primary') };
-                }
-
-                await accountHistoryModel.changePrimaryAccount(userId, accountId);
-                await payoutLimit.log(req, { userId, acId: accountId, fromAcId, action: 'primary', status: 'applied' });
-                return { pendingReview: false };
-            });
+            return await accountHistoryModel.changePrimaryAccount(userId, accountId);
         } catch (error) {
             if (error.statusCode) throw error;
             console.error('Error in Account Service:', error.message);
@@ -60,20 +27,21 @@ class AccountHistoryModel {
         }
     }
 
-    // Checked before the OTP email is sent: a second primary switch cannot be queued while one waits.
-    static async assertNoWaitingPrimary(userId, accountId) {
-        if (!(await payoutLimit.ready())) return;
-        const fromAcId = await accountHistoryModel.getPrimaryAccountId(userId);
-        if (fromAcId !== null && Number(fromAcId) === Number(accountId)) return;
-        if ((await payoutLimit.usedRecently(userId, 'primary')) < payoutLimit.LIMITS.primary) return;
-        if (await payoutLimit.pendingPrimary(userId)) {
-            const err = new Error('You already have a primary account change waiting for review.');
-            err.statusCode = 400;
-            throw err;
+    // Bank account change limit (helpers/payoutChangeLimit.js): 2 deletes in 30 days. The count and the delete run
+    // under one per-user lock; only a delete that was made is counted. req is only used for the IP address and browser.
+    static async softDeleteAccount(userId, accountId, req = null) {
+        if (await payoutLimit.ready()) {
+            return payoutLimit.withUserLock(userId, async () => {
+                await payoutLimit.assertAllowed(userId, 'delete');
+                const result = await this.deleteAccount(userId, accountId);
+                if (result !== false) await payoutLimit.log(req, { userId, acId: accountId, action: 'delete' });
+                return result;
+            });
         }
+        return this.deleteAccount(userId, accountId);
     }
 
-    static async softDeleteAccount(userId, accountId) {
+    static async deleteAccount(userId, accountId) {
         try {
             // First check if the account is primary
             const account = await accountHistoryModel.getAccountById(userId, accountId);
@@ -91,15 +59,6 @@ class AccountHistoryModel {
 
             // Proceed with soft delete
             const result = await accountHistoryModel.softDeleteAccount(userId, accountId);
-
-            // A deleted account can no longer be approved: close any request still waiting for it.
-            if (await payoutLimit.ready()) {
-                await db.promise().query(
-                    `UPDATE tbl_payout_change_log SET status = 'cancelled', reviewed_at = NOW(), review_note = 'Account deleted by the user'
-                      WHERE user_id = ? AND ac_id = ? AND status = 'pending'`,
-                    [userId, accountId]
-                );
-            }
             return result;
 
         } catch (error) {

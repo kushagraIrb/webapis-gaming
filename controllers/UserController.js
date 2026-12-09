@@ -6,6 +6,7 @@ const requestIp = require('request-ip');
 const userModel = require('../models/userModel');
 const DeviceTrust = require('../services/deviceTrustService');
 const AccountOtp = require('../services/accountOtpService');
+const payoutLimit = require('../helpers/payoutChangeLimit');
 const EmailSetup = require('../services/emailSetupService');
 const authLog = require('../models/authLogModel');
 const TotpService = require('../services/totpService');
@@ -678,6 +679,8 @@ class UserController {
             const gate = await AccountOtp.gateAction(req, userId, AccountOtp.PURPOSES.ADD, accountData, {
                 hint,
                 precheck: async () => {
+                    // Over the bank account change limit: refuse before a code is sent.
+                    if (!(await payoutLimit.isFirstAccount(userId))) await payoutLimit.assertAllowed(userId, 'add');
                     if (await userModel.isAddAccountBlocked(userId)) {
                         const err = new Error('You already have an account added. Adding a new account is temporarily not allowed.');
                         err.statusCode = 400;
@@ -696,9 +699,9 @@ class UserController {
             }
 
             const response = await userService.addAccount(userId, accountData, req);
-            AccountOtp.completed(req, userId, AccountOtp.PURPOSES.ADD, { acId: response.acId, hint, pendingReview: !!response.pendingReview });
+            AccountOtp.completed(req, userId, AccountOtp.PURPOSES.ADD, { acId: response.acId, hint });
 
-            return res.status(200).send({ status: response.status, ...(response.pendingReview && { pendingReview: true }) });
+            return res.status(200).send({ status: response.status });
         } catch (error) {
             const statusCode = error.statusCode || 500;
 

@@ -9,6 +9,7 @@ const randomstring = require('randomstring');
 
 const jwt = require('jsonwebtoken');
 const { logger } = require('../logger');
+const payoutLimit = require('../helpers/payoutChangeLimit');
 const { JWT_SECRET, BASE_URL } = process.env;
 
 const requestIp = require('request-ip');
@@ -21,7 +22,6 @@ const moment = require('moment-timezone');
 const { deliverOtp } = require('../helpers/otpDelivery');
 const browserName = require('../helpers/browserName');
 const { clientIp, clientBrowser } = require('../helpers/clientInfo');
-const payoutLimit = require('../helpers/payoutChangeLimit');
 
 // Change password: 3 wrong old passwords block changing the password for 24 hours.
 const OLD_PASSWORD_MAX_WRONG = 3;
@@ -784,29 +784,25 @@ class UserService {
         }
     }
 
-    // req is only used to record the IP address and browser in the payout change log.
+    // Bank account change limit (helpers/payoutChangeLimit.js): 2 new accounts in 30 days, the first one free. The
+    // count and the insert run under one per-user lock. Until its SQL is run, everything works exactly as before.
+    // req is only used to record the IP address and browser in the log.
     static async addAccount(userId, accountData, req = null) {
-        // Payout change limit (helpers/payoutChangeLimit.js): the count and the insert run under one
-        // per-user lock. Until its SQL is run, everything below works exactly as before.
         if (await payoutLimit.ready()) {
             return payoutLimit.withUserLock(userId, async () => {
                 const first = await payoutLimit.isFirstAccount(userId);
-                const overLimit = !first && (await payoutLimit.usedRecently(userId, 'add')) >= payoutLimit.LIMITS.add;
-                const response = await this.saveAccount(userId, accountData, { pendingReview: overLimit });
-                await payoutLimit.log(req, {
-                    userId, acId: response.acId, action: 'add', status: overLimit ? 'pending' : 'applied', exempt: first,
-                });
-                return overLimit
-                    ? { status: payoutLimit.reviewMessage('add'), acId: response.acId, pendingReview: true }
-                    : response;
+                if (!first) await payoutLimit.assertAllowed(userId, 'add');
+                const response = await this.saveAccount(userId, accountData);
+                await payoutLimit.log(req, { userId, acId: response.acId, action: 'add', exempt: first });
+                return response;
             });
         }
         return this.saveAccount(userId, accountData);
     }
 
-    static async saveAccount(userId, accountData, options = {}) {
+    static async saveAccount(userId, accountData) {
         try {
-            const result = await userModel.addAccount(userId, accountData, options);
+            const result = await userModel.addAccount(userId, accountData);
 
             if (result && result.blocked) {
                 const err = new Error('You already have an account added. Adding a new account is temporarily not allowed.');

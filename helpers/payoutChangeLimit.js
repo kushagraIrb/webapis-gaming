@@ -1,31 +1,37 @@
 const db = require('../config/database');
 const { clientIp, clientBrowser } = require('./clientInfo');
 
-// Payout detail change limit. In any 30 days a user may, on their own:
-//   - add 2 bank accounts            (action 'add')
-//   - switch their primary account 2 times (action 'primary')
-// A change over the limit is not refused: it is saved as "waiting for review" and only takes effect
-// when an admin approves it (admin panel -> Payout Change Requests). Deleting an account is not limited.
-// A user's very first bank account is never counted. Counting starts the day sql/20261208-payout-change-limit.sql
-// is run; until then ready() is false and everything works exactly as before (no limit, nothing logged).
-const LIMITS = { add: 2, primary: 2 };
+// Bank account change limit. In any 30 days a user may:
+//   - add 2 bank accounts     (action 'add')
+//   - delete 2 bank accounts  (action 'delete')
+// A change over the limit is refused, with the date the next one is allowed. A user's very first bank account is
+// never counted. Primary account switches are not limited here (the 24 hour rule in helpers/primaryLock.js stays).
+// Counting starts the day sql/20261208-payout-change-limit.sql is run; until then ready() is false and everything
+// works exactly as before (no limit, nothing logged).
+const LIMITS = { add: 2, delete: 2 };
 const WINDOW_DAYS = 30;
 
 let isReady = false;
 let checkedAt = 0;
+let checking = null;
 
+// Callers that arrive while the lookup is still running wait for its answer (same as helpers/primaryLock.js).
 async function ready() {
     if (isReady) return true;
+    if (checking) return checking;
     if (Date.now() - checkedAt < 60 * 1000) return false;
-    checkedAt = Date.now();
-    try {
-        const [table] = await db.promise().query("SHOW TABLES LIKE 'tbl_payout_change_log'");
-        const [column] = await db.promise().query("SHOW COLUMNS FROM tbl_user_account LIKE 'review_status'");
-        isReady = table.length > 0 && column.length > 0;
-    } catch (error) {
-        isReady = false;
-    }
-    return isReady;
+    checking = (async () => {
+        try {
+            const [table] = await db.promise().query("SHOW TABLES LIKE 'tbl_payout_change_log'");
+            isReady = table.length > 0;
+        } catch (error) {
+            isReady = false;
+        }
+        checkedAt = Date.now();
+        checking = null;
+        return isReady;
+    })();
+    return checking;
 }
 
 // Runs fn with a per-user lock, so two quick requests cannot both count as "within the limit".
@@ -49,15 +55,21 @@ async function withUserLock(userId, fn) {
     }
 }
 
-// Changes of one kind that count against the limit in the last 30 days (done at once or approved).
-async function usedRecently(userId, action) {
-    const [[row]] = await db.promise().query(
-        `SELECT COUNT(*) AS used FROM tbl_payout_change_log
-          WHERE user_id = ? AND action = ? AND status IN ('applied', 'approved') AND exempt = 0
-            AND created_at > NOW() - INTERVAL ${WINDOW_DAYS} DAY`,
+// Changes of one kind that count against the limit in the last 30 days, and when the next one is allowed
+// (null while one is still left).
+async function used(userId, action) {
+    const [rows] = await db.promise().query(
+        `SELECT DATE_FORMAT(created_at + INTERVAL ${WINDOW_DAYS} DAY, '%Y-%m-%d %H:%i:%s') AS frees_at
+           FROM tbl_payout_change_log
+          WHERE user_id = ? AND action = ? AND status = 'applied' AND exempt = 0
+            AND created_at > NOW() - INTERVAL ${WINDOW_DAYS} DAY
+          ORDER BY created_at DESC`,
         [userId, action]
     );
-    return Number(row.used) || 0;
+    const limit = LIMITS[action];
+    // With the limit used up, a change is allowed again when the oldest of the last `limit` changes is 30 days old.
+    const nextAt = rows.length >= limit ? rows[limit - 1].frees_at : null;
+    return { used: rows.length, limit, left: Math.max(0, limit - rows.length), nextAt };
 }
 
 // True when the user has never had a bank account (their first one is not counted).
@@ -66,45 +78,47 @@ async function isFirstAccount(userId) {
     return rows.length === 0;
 }
 
-async function pendingPrimary(userId) {
-    const [rows] = await db.promise().query(
-        `SELECT id, ac_id, created_at FROM tbl_payout_change_log
-          WHERE user_id = ? AND action = 'primary' AND status = 'pending' ORDER BY id DESC LIMIT 1`,
-        [userId]
-    );
-    return rows[0] || null;
+// "12 Jan 2027, 3:40 pm" from the database's "2027-01-12 15:40:00" (the database clock is IST).
+function formatWhen(value) {
+    const m = String(value || '').match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})/);
+    if (!m) return String(value || '');
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const h = Number(m[4]);
+    return `${Number(m[3])} ${months[Number(m[2]) - 1]} ${m[1]}, ${h % 12 || 12}:${m[5]} ${h < 12 ? 'am' : 'pm'}`;
 }
 
-async function log(req, { userId, acId = null, fromAcId = null, action, status, exempt = 0 }) {
-    const [result] = await db.promise().query(
-        `INSERT INTO tbl_payout_change_log (user_id, ac_id, from_ac_id, action, status, exempt, ip_address, browser, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
-        [userId, acId, fromAcId, action, status, exempt ? 1 : 0,
+// Throws when the user has used up the change of this kind. Nothing is checked until the SQL is run.
+async function assertAllowed(userId, action) {
+    if (!(await ready())) return;
+    const u = await used(userId, action);
+    if (u.left > 0) return;
+    const what = action === 'add' ? 'add' : 'delete';
+    const err = new Error(
+        `You can ${what} only ${u.limit} bank accounts in ${WINDOW_DAYS} days. You can ${what} another after ${formatWhen(u.nextAt)}.`
+    );
+    err.statusCode = 400;
+    err.limitReached = true;
+    throw err;
+}
+
+async function log(req, { userId, acId = null, action, exempt = 0 }) {
+    await db.promise().query(
+        `INSERT INTO tbl_payout_change_log (user_id, ac_id, action, status, exempt, ip_address, browser, created_at)
+         VALUES (?, ?, ?, 'applied', ?, ?, ?, NOW())`,
+        [userId, acId, action, exempt ? 1 : 0,
             req ? (clientIp(req) || null) : null, req ? String(clientBrowser(req) || '').slice(0, 512) || null : null]
     );
-    return result.insertId;
 }
 
-// What the account page shows: how many changes of each kind are left, and any waiting primary switch.
+// What the account pages show: adds and deletes left in the last 30 days (null until the SQL is run).
 async function usage(userId) {
     if (!(await ready())) return null;
-    const [add, primary, waiting] = await Promise.all([
-        usedRecently(userId, 'add'),
-        usedRecently(userId, 'primary'),
-        pendingPrimary(userId),
-    ]);
+    const [add, del] = await Promise.all([used(userId, 'add'), used(userId, 'delete')]);
     return {
         windowDays: WINDOW_DAYS,
-        add: { used: add, limit: LIMITS.add, left: Math.max(0, LIMITS.add - add) },
-        primary: { used: primary, limit: LIMITS.primary, left: Math.max(0, LIMITS.primary - primary) },
-        pendingPrimaryAcId: waiting ? Number(waiting.ac_id) : null,
+        add: { ...add, nextAt: add.nextAt && formatWhen(add.nextAt) },
+        delete: { ...del, nextAt: del.nextAt && formatWhen(del.nextAt) },
     };
 }
 
-function reviewMessage(action) {
-    return action === 'add'
-        ? `You have already added ${LIMITS.add} bank accounts in the last ${WINDOW_DAYS} days. This account has been sent for review and can be used once our team approves it.`
-        : `You have already changed your primary account ${LIMITS.primary} times in the last ${WINDOW_DAYS} days. This change has been sent for review; your current primary account stays in use until our team approves it.`;
-}
-
-module.exports = { LIMITS, WINDOW_DAYS, ready, withUserLock, usedRecently, isFirstAccount, pendingPrimary, log, usage, reviewMessage };
+module.exports = { LIMITS, WINDOW_DAYS, ready, withUserLock, used, isFirstAccount, assertAllowed, log, usage };
