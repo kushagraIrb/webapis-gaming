@@ -59,7 +59,8 @@ async function withUserLock(userId, fn) {
 // (null while one is still left).
 async function used(userId, action) {
     const [rows] = await db.promise().query(
-        `SELECT DATE_FORMAT(created_at + INTERVAL ${WINDOW_DAYS} DAY, '%Y-%m-%d %H:%i:%s') AS frees_at
+        // As seconds since 1970, so the date shown is right whatever time zone the database clock uses.
+        `SELECT UNIX_TIMESTAMP(created_at + INTERVAL ${WINDOW_DAYS} DAY) AS frees_at
            FROM tbl_payout_change_log
           WHERE user_id = ? AND action = ? AND status = 'applied' AND exempt = 0
             AND created_at > NOW() - INTERVAL ${WINDOW_DAYS} DAY
@@ -78,13 +79,17 @@ async function isFirstAccount(userId) {
     return rows.length === 0;
 }
 
-// "12 Jan 2027, 3:40 pm" from the database's "2027-01-12 15:40:00" (the database clock is IST).
-function formatWhen(value) {
-    const m = String(value || '').match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})/);
-    if (!m) return String(value || '');
-    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const h = Number(m[4]);
-    return `${Number(m[3])} ${months[Number(m[2]) - 1]} ${m[1]}, ${h % 12 || 12}:${m[5]} ${h < 12 ? 'am' : 'pm'}`;
+// "12 Jan 2027, 3:40 pm" in Indian time, from seconds since 1970.
+function formatWhen(seconds) {
+    const ms = Number(seconds) * 1000;
+    if (!Number.isFinite(ms) || ms <= 0) return '';
+    const p = {};
+    const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric',
+        hour: 'numeric', minute: '2-digit', hour12: true,
+    }).formatToParts(new Date(ms));
+    for (const { type, value } of parts) p[type] = value;
+    return `${p.day} ${p.month} ${p.year}, ${p.hour}:${p.minute} ${String(p.dayPeriod || '').toLowerCase()}`;
 }
 
 // Throws when the user has used up the change of this kind. Nothing is checked until the SQL is run.
