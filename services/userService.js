@@ -10,6 +10,7 @@ const randomstring = require('randomstring');
 const jwt = require('jsonwebtoken');
 const { logger } = require('../logger');
 const payoutLimit = require('../helpers/payoutChangeLimit');
+const premiumMove = require('../helpers/premiumMove');
 const { JWT_SECRET, BASE_URL } = process.env;
 
 const requestIp = require('request-ip');
@@ -85,6 +86,8 @@ class UserService {
             throw err;
         }
 
+        await premiumMove.assertCanLogin(user.id);
+
         if (req) {
             const gate = await DeviceTrust.gate(user, req, 'google');
             if (!gate.trusted) {
@@ -98,6 +101,7 @@ class UserService {
     }
 
     static async issueSession(userId) {
+        await premiumMove.assertCanLogin(userId);
         const accessToken = jwt.sign({ id: userId }, JWT_SECRET, { expiresIn: '30d' });
         const refreshToken = jwt.sign({ id: userId }, JWT_SECRET, { expiresIn: '30d' });
         await userModel.updateSessionToken(userId, accessToken, refreshToken);
@@ -558,6 +562,9 @@ class UserService {
             throw err;
         }
 
+        // Moved (or moving) to Premium: the password was right, so say where the account is now.
+        await premiumMove.assertCanLogin(user.id);
+
         // A browser this account has not passed the email OTP on gets no session yet.
         const gate = await DeviceTrust.gate(user, req, 'password');
         if (!gate.trusted) {
@@ -953,6 +960,8 @@ class UserService {
             // Verify the refresh token
             const decoded = jwt.verify(incomingRefreshToken, JWT_SECRET);
 
+            await premiumMove.assertCanLogin(decoded.id);
+
             // Fetch the user's current refresh token from the database
             const userTokens = await userModel.fetchTokens(decoded.id);
 
@@ -975,6 +984,8 @@ class UserService {
             // Return the new access token
             return { accessToken: newAccessToken };
         } catch (err) {
+            if (err.premium) throw err;
+
             // A bad, expired, replaced or cleared (force logout) refresh token is the caller's
             // problem: 401, not a server error. Anything else (for example the database being
             // down) keeps the generic message and stays a 500 so it is still logged.

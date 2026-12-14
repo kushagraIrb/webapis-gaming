@@ -4,6 +4,7 @@ const jwt = require('jsonwebtoken');
 const util = require('util');
 const db = require('../config/database');
 const toastEventModel = require('../models/toastEventModel');
+const premiumMove = require('../helpers/premiumMove');
 const { logger } = require('../logger');
 
 const query = util.promisify(db.query).bind(db);
@@ -64,6 +65,10 @@ function setupSocketServer(httpServer) {
                 return next(new Error('blocked'));
             }
 
+            if (await premiumMove.blockFor(decoded.id)) {
+                return next(new Error('premium_move'));
+            }
+
             socket.data.userId = decoded.id;
             next();
         } catch (err) {
@@ -101,6 +106,11 @@ function setupSocketServer(httpServer) {
             }
         });
     });
+
+    setInterval(() => {
+        const here = [...new Set([...io.of('/').sockets.values()].map((socket) => socket.data.userId).filter(Boolean))];
+        premiumMove.touchMany(here).catch((err) => logger.error(`Premium move: noting online users failed: ${err.message}`));
+    }, 60 * 1000).unref();
 
     return io;
 }

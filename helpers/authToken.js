@@ -2,6 +2,7 @@ const jwt = require('jsonwebtoken');
 const db = require('../config/database'); // adjust the path to your DB connection module
 const util = require('util');
 const mustChange = require('./mustChangePassword');
+const premiumMove = require('./premiumMove');
 
 // Promisify query if you're using mysql or mysql2
 const query = util.promisify(db.query).bind(db);
@@ -65,6 +66,12 @@ const authToken = async (req, res, next) => {
         }
 
         const user = results[0];
+
+        // A user who moved to Premium has no session here any more: say where the account is, not "session expired".
+        const premiumBlock = await premiumMove.blockFor(decoded.id, { seen: user.session_token === token });
+        if (premiumBlock) {
+            return res.status(premiumBlock.statusCode).json(premiumBlock.body);
+        }
 
         // ADD THESE LOGS FOR DEBUGGING
         // console.log("-----------------------------------------");

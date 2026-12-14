@@ -12,6 +12,7 @@ const authLog = require('../models/authLogModel');
 const TotpService = require('../services/totpService');
 const LoginBlock = require('../services/loginBlockService');
 const passwordRules = require('../helpers/passwordRules');
+const premiumMove = require('../helpers/premiumMove');
 const bcrypt = require('bcrypt');
 
 // Registration must not fail after the account exists, so a problem here is only logged.
@@ -271,7 +272,7 @@ class UserController {
             if (statusCode === 500) {
                 logger.error(`Google login error: ${error.message}`, { stack: error.stack });
             }
-            return res.status(statusCode).send({ msg: error.message || 'Google login failed.' });
+            return res.status(statusCode).send({ msg: error.message || 'Google login failed.', ...premiumMove.errorBody(error) });
         }
     }
 
@@ -415,7 +416,7 @@ class UserController {
                 return res.status(401).send({ msg: LoginBlock.attemptsMessage(apiResponseMsg, attemptsLeft), attemptsLeft });
             }
 
-            return res.status(statusCode).send({ msg: apiResponseMsg });
+            return res.status(statusCode).send({ msg: apiResponseMsg, ...premiumMove.errorBody(error) });
         }
     }
 
@@ -447,6 +448,7 @@ class UserController {
 
             return res.status(statusCode).send({
                 msg: statusCode === 500 ? 'Something went wrong' : error.message,
+                ...premiumMove.errorBody(error),
                 ...(error.restartLogin && { restartLogin: true })
             });
         }
@@ -461,6 +463,7 @@ class UserController {
         }
         return res.status(statusCode).send({
             msg: statusCode === 500 ? 'Something went wrong' : error.message,
+            ...premiumMove.errorBody(error),
             ...(error.restartLogin && { restartLogin: true }),
             ...(error.restartEmailSetup && { restartEmailSetup: true }),
             ...(error.emailRequired && { emailRequired: true })
@@ -573,6 +576,7 @@ class UserController {
 
             return res.status(statusCode).send({
                 msg: statusCode === 500 ? 'Something went wrong' : error.message,
+                ...premiumMove.errorBody(error),
                 ...(error.restartLogin && { restartLogin: true })
             });
         }
@@ -820,7 +824,8 @@ class UserController {
             }
     
             return res.status(statusCode).send({
-                msg: error.message || 'Something went wrong'
+                msg: error.message || 'Something went wrong',
+                ...premiumMove.errorBody(error)
             });
         }
     }
