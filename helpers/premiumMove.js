@@ -32,6 +32,27 @@ async function touch(userId) {
     return result.affectedRows > 0;
 }
 
+// The "Congratulations" popup (which also opens Premium by itself) is shown this many times. After that the old site
+// only shows a plain message with the Premium link. Several requests within a minute (one page load, one login) count
+// once. Needs migrations/20261215-premium-move-popup-count.sql in the admin API; without it the popup always shows.
+const POPUP_TIMES = 5;
+
+async function popupsShown(userId) {
+    try {
+        await db.promise().query(
+            `UPDATE tbl_premium_move SET popup_count = popup_count + 1, popup_last_at = NOW()
+             WHERE user_id = ? AND status = 'done'
+               AND (popup_last_at IS NULL OR popup_last_at < NOW() - INTERVAL 60 SECOND)`,
+            [userId]
+        );
+        const [rows] = await db.promise().query('SELECT popup_count FROM tbl_premium_move WHERE user_id = ?', [userId]);
+        return rows.length ? Number(rows[0].popup_count) || 0 : 0;
+    } catch (error) {
+        if (error.code === 'ER_BAD_FIELD_ERROR') return 0; // column not added yet: keep the popup
+        throw error;
+    }
+}
+
 // What to answer instead of doing the request, or null to carry on.
 // `seen` = false for a check that is not the user being active.
 async function blockFor(userId, { seen = true } = {}) {
@@ -45,11 +66,13 @@ async function blockFor(userId, { seen = true } = {}) {
         return { statusCode: 409, body: { premiumMoving: true, message, msg: message } };
     }
     if (status === 'done') {
+        const premiumUrl = process.env.PREMIUM_SITE_URL || null;
+        if ((await popupsShown(userId)) > POPUP_TIMES) {
+            const message = `Your account is on Premium Gaming Helper${premiumUrl ? `: ${premiumUrl}` : '.'}`;
+            return { statusCode: 403, body: { premiumMovedPlain: true, premiumUrl, message, msg: message } };
+        }
         const message = 'Congratulations! You are now a Premium member. Please continue on Premium Gaming Helper.';
-        return {
-            statusCode: 403,
-            body: { premiumMoved: true, premiumUrl: process.env.PREMIUM_SITE_URL || null, message, msg: message },
-        };
+        return { statusCode: 403, body: { premiumMoved: true, premiumUrl, message, msg: message } };
     }
     return null;
 }
