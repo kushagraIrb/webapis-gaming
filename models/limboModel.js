@@ -1,5 +1,6 @@
 const db = require('../config/database');
 const moment = require('moment');
+const premiumMove = require('../helpers/premiumMove');
 
 class LimboModel {
     static async getUserByToken(token) {
@@ -10,6 +11,8 @@ class LimboModel {
                 WHERE session_token = ?
             `;
             const [[result]] = await db.promise().query(query, [token]);
+            // Frozen or moved to Premium: no more bets here.
+            if (result && await premiumMove.blockFor(result.id)) return null;
             return result || null;
         } catch (error) {
             console.error('Error fetching user by token:', error.message);
