@@ -3,6 +3,7 @@ const { logger } = require('../logger');
 const accountHistoryService = require('../services/accountHistoryService');
 const accountHistoryModel = require('../models/accountHistoryModel');
 const AccountOtp = require('../services/accountOtpService');
+const payoutLimit = require('../helpers/payoutChangeLimit');
 
 // account_id must be a whole number. Anything else (an object or array, which the database layer
 // would expand into SQL, a negative number, text) is refused before it reaches a query.
@@ -29,11 +30,14 @@ class AccountHistoryController {
 
             // Fetch account history or count using the service
             const { accountData, totalCount } = await accountHistoryService.fetchAccountHistory(userId, Number(page), Number(perPage));
+            // Bank account changes left in the last 30 days (null until the limit's SQL is run).
+            const changeLimits = await payoutLimit.usage(userId).catch(() => null);
 
             return res.status(200).send({
                 status: true,
                 data: accountData,
                 count: totalCount,
+                changeLimits,
                 currentPage: Number(page),
                 perPage: Number(perPage),
                 totalPages: Math.ceil(totalCount / perPage),
@@ -149,6 +153,8 @@ class AccountHistoryController {
                         err.statusCode = 400;
                         throw err;
                     }
+                    // Over the bank account change limit: refuse before a code is sent.
+                    await payoutLimit.assertAllowed(userId, 'delete');
                 },
             });
             if (!gate.proceed) {
@@ -156,7 +162,7 @@ class AccountHistoryController {
             }
 
             // Call the service
-            const result = await accountHistoryService.softDeleteAccount(userId, account_id);
+            const result = await accountHistoryService.softDeleteAccount(userId, account_id, req);
 
             // If the service returned false, it means the account is primary
             if (result === false) {

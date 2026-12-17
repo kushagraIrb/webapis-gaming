@@ -1,4 +1,5 @@
 const accountHistoryModel = require('../models/accountHistoryModel');
+const payoutLimit = require('../helpers/payoutChangeLimit');
 
 class AccountHistoryModel {
     // Fetch account history or count for a user
@@ -26,7 +27,21 @@ class AccountHistoryModel {
         }
     }
 
-    static async softDeleteAccount(userId, accountId) {
+    // Bank account change limit (helpers/payoutChangeLimit.js): 2 deletes in 30 days. The count and the delete run
+    // under one per-user lock; only a delete that was made is counted. req is only used for the IP address and browser.
+    static async softDeleteAccount(userId, accountId, req = null) {
+        if (await payoutLimit.ready()) {
+            return payoutLimit.withUserLock(userId, async () => {
+                await payoutLimit.assertAllowed(userId, 'delete');
+                const result = await this.deleteAccount(userId, accountId);
+                if (result !== false) await payoutLimit.log(req, { userId, acId: accountId, action: 'delete' });
+                return result;
+            });
+        }
+        return this.deleteAccount(userId, accountId);
+    }
+
+    static async deleteAccount(userId, accountId) {
         try {
             // First check if the account is primary
             const account = await accountHistoryModel.getAccountById(userId, accountId);

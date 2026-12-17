@@ -9,6 +9,7 @@ const randomstring = require('randomstring');
 
 const jwt = require('jsonwebtoken');
 const { logger } = require('../logger');
+const payoutLimit = require('../helpers/payoutChangeLimit');
 const { JWT_SECRET, BASE_URL } = process.env;
 
 const requestIp = require('request-ip');
@@ -783,7 +784,23 @@ class UserService {
         }
     }
 
-    static async addAccount(userId, accountData) {
+    // Bank account change limit (helpers/payoutChangeLimit.js): 2 new accounts in 30 days, the first one free. The
+    // count and the insert run under one per-user lock. Until its SQL is run, everything works exactly as before.
+    // req is only used to record the IP address and browser in the log.
+    static async addAccount(userId, accountData, req = null) {
+        if (await payoutLimit.ready()) {
+            return payoutLimit.withUserLock(userId, async () => {
+                const first = await payoutLimit.isFirstAccount(userId);
+                if (!first) await payoutLimit.assertAllowed(userId, 'add');
+                const response = await this.saveAccount(userId, accountData);
+                await payoutLimit.log(req, { userId, acId: response.acId, action: 'add', exempt: first });
+                return response;
+            });
+        }
+        return this.saveAccount(userId, accountData);
+    }
+
+    static async saveAccount(userId, accountData) {
         try {
             const result = await userModel.addAccount(userId, accountData);
 
