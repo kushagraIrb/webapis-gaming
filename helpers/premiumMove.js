@@ -1,4 +1,18 @@
+const crypto = require('crypto');
 const db = require('../config/database');
+
+// The Premium link carries a signed pass saying which user was sent, valid for 30 minutes, so Premium's
+// "verify your number" step only accepts that user's own number. Premium checks it with the same
+// PREMIUM_LINK_SECRET. Without the secret the plain address is sent, as before.
+const PASS_MINUTES = 30;
+function premiumLink(userId) {
+    const base = process.env.PREMIUM_SITE_URL || null;
+    const secret = process.env.PREMIUM_LINK_SECRET || '';
+    if (!base || !secret) return base;
+    const body = Buffer.from(JSON.stringify({ u: Number(userId), exp: Date.now() + PASS_MINUTES * 60 * 1000 })).toString('base64url');
+    const sig = crypto.createHmac('sha256', secret).update(`premium-link:${body}`).digest('base64url');
+    return `${base}${base.includes('?') ? '&' : '?'}pass=${body}.${sig}`;
+}
 
 // A user promoted to Premium has a row in tbl_premium_move (made by the admin API, which also does the moving):
 //   waiting  plays here as normal; each request is noted, because the move only starts once the user is away
@@ -66,10 +80,12 @@ async function blockFor(userId, { seen = true } = {}) {
         return { statusCode: 409, body: { premiumMoving: true, message, msg: message } };
     }
     if (status === 'done') {
-        const premiumUrl = process.env.PREMIUM_SITE_URL || null;
+        const siteUrl = process.env.PREMIUM_SITE_URL || null;
+        const premiumUrl = premiumLink(userId);
         if ((await popupsShown(userId)) > POPUP_TIMES) {
-            const message = `Your account is on Premium Gaming Helper${premiumUrl ? `: ${premiumUrl}` : '.'}`;
-            return { statusCode: 403, body: { premiumMovedPlain: true, premiumUrl, message, msg: message } };
+            // The message shows the plain address; premiumUrl (with the pass) is what a link or button opens.
+            const message = `Your account is on Premium Gaming Helper${siteUrl ? `: ${siteUrl}` : '.'}`;
+            return { statusCode: 403, body: { premiumMovedPlain: true, premiumUrl, premiumSiteUrl: siteUrl, message, msg: message } };
         }
         const message = 'Congratulations! You are now a Premium member. Please continue on Premium Gaming Helper.';
         return { statusCode: 403, body: { premiumMoved: true, premiumUrl, message, msg: message } };
@@ -99,4 +115,4 @@ async function touchMany(userIds) {
     );
 }
 
-module.exports = { blockFor, assertCanLogin, errorBody, touchMany };
+module.exports = { blockFor, assertCanLogin, errorBody, touchMany, premiumLink };
