@@ -11,7 +11,16 @@ exports.signUpValidation = [
     // check('last_name','Last name is required').not().isEmpty(),
     check('phone','Phone is required').not().isEmpty(),
     check('email','Email is required').not().isEmpty(),
-    check('email','Please enter a valid email').isEmail().normalizeEmail({ gmail_remove_dots:false }),
+    // Keep the address as typed (only lower-case it): the sign-up code was saved for that exact address, so
+    // removing a +tag (name+test@gmail.com) here made every such sign-up fail with "Invalid OTP".
+    check('email','Please enter a valid email').isEmail().normalizeEmail({
+        gmail_remove_dots: false,
+        gmail_remove_subaddress: false,
+        gmail_convert_googlemaildotcom: false,
+        outlookdotcom_remove_subaddress: false,
+        yahoo_remove_subaddress: false,
+        icloud_remove_subaddress: false,
+    }),
     check('pincode','Pincode is required').not().isEmpty(),
     // A new account's password: at least 8 characters, one uppercase letter, one number and one special character
     // (the same rules as Change Password). Login does not use this: existing accounts keep their passwords.
