@@ -125,15 +125,19 @@ const creditRows = async (matchId) =>
   (await q(`SELECT user_id, credit_amount, t_status FROM tbl_transaction_history
             WHERE bet_id IN (SELECT bet_id FROM tbl_coin_bet WHERE match_id = ?) AND type = 'Credit'`, [matchId]))[0];
 
+// The state a hand refund leaves behind (what was done for user 13751 on 23 Dec): a Credit row for the bet,
+// the bet closed and the match closed. The service no longer refunds by itself.
 async function refund(matchId) {
-  const connection = await db.promise().getConnection();
-  try {
-    const [[match]] = await q('SELECT * FROM tbl_upcoming_match_coinflip WHERE id = ?', [matchId]);
-    await CoinFlipService._refundUnsettledMatch(match, connection, moment.tz(IST));
-  } finally { connection.release(); }
+  const [bets] = await q('SELECT bet_id, user_id, amount FROM tbl_coin_bet WHERE match_id = ? AND status = 1', [matchId]);
+  for (const b of bets) {
+    await q(`INSERT INTO tbl_transaction_history (bet_id, match_id, coin_match_id, user_id, credit_amount, total_amount, type, t_status, transaction_date)
+             VALUES (?, ?, ?, ?, ?, 500, 'Credit', 'Cancel', ?)`, [b.bet_id, matchId, matchId, b.user_id, b.amount, moment().tz(IST).format(SQL_TIME)]);
+    await q('UPDATE tbl_coin_bet SET status = 0 WHERE bet_id = ?', [b.bet_id]);
+  }
+  await q('UPDATE tbl_upcoming_match_coinflip SET status = 0 WHERE id = ?', [matchId]);
 }
 
-test('a bet refunded because its match was cancelled shows as Refunded in all three lists', async () => {
+test('a bet refunded because its match was cancelled (refunded by hand) shows as Refunded in all three lists', async () => {
   const matchId = await makeMatch(-200);
   const { userId, betId } = await makeBettor(matchId, { wallet: 100, bonus: 0, prediction: 'Head' });
   await refund(matchId);

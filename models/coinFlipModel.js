@@ -16,9 +16,8 @@ const { logQuery } = require('../helpers/dbLogger');
 */
 const exec = (connection) => connection || db.promise();
 
-// A bet that was refunded because its match never got a result (see _refundUnsettledMatch in
-// the service): the bet was closed (status 0) and a Credit row exists for it. The ledger lookup
-// is by the indexed bet_id, and coin_match_id keeps a regular bet with the same number out.
+// A bet that was refunded because its match was cancelled (done by hand by an admin): the bet was
+// closed (status 0) and a Credit row exists for it. The ledger lookup is by the indexed bet_id, and coin_match_id keeps a regular bet with the same number out.
 const REFUNDED_BET_SQL = (b) => `(${b}.status = 0 AND EXISTS (
     SELECT 1 FROM tbl_transaction_history rt
     WHERE rt.bet_id = ${b}.bet_id AND rt.user_id = ${b}.user_id
