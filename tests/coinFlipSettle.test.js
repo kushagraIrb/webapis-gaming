@@ -1,5 +1,5 @@
-// Coin flip settlement: one clock reading, retry of a missed match, refund of a match that
-// never got a result, the 10-second cap on waiting before the next match.
+// Coin flip settlement: one clock reading, retry of a missed match (never refunded), the 10-second cap on
+// waiting before the next match.
 // (services/coinFlipService.js, models/coinFlipModel.js)
 //
 // Run with:  node --test tests/coinFlipSettle.test.js
@@ -182,12 +182,12 @@ async function withFailingSettle(matchId, fn) {
   try { return await fn(); } finally { CoinFlipService._settleMatch = real; }
 }
 
-test('a match that fails to settle is retried, not refunded, in the first 3 minutes', async () => {
+test('a match that fails to settle is retried and settled on a later run', async () => {
   const id = await makeMatch(-60);
   const u = await makeBettor(id, { wallet: 100, bonus: 0, prediction: 'Head' });
   await withFailingSettle(id, () => CoinFlipService.settleEligibleMatch({ thenCreateNext: false }).catch(() => {}));
   assert.equal((await matchRow(id)).status, 1, 'still open, so the next run tries again');
-  assert.equal((await creditRows(id)).length, 0, 'nothing refunded yet');
+  assert.equal((await creditRows(id)).length, 0, 'nothing paid or refunded');
   assert.equal(await walletOf(u.userId), 400);
 
   // the next run, with settling working again, settles it
@@ -195,39 +195,27 @@ test('a match that fails to settle is retried, not refunded, in the first 3 minu
   assert.equal((await matchRow(id)).status, 2);
 });
 
-test('a match still unsettled 3 minutes after its time is refunded once: wallet part to wallet, bonus part to bonus', async () => {
+test('a match that keeps failing, even more than 3 minutes late, is never refunded or closed: it stays open and is settled when it works again', async () => {
   const id = await makeMatch(-200);
   const u = await makeBettor(id, { wallet: 70, bonus: 30, prediction: 'Head' });
   assert.equal(await walletOf(u.userId), 430);
   assert.equal(await bonusOf(u.userId), 70);
 
-  await withFailingSettle(id, () => CoinFlipService.settleEligibleMatch({ thenCreateNext: false }).catch(() => {}));
-
-  assert.equal(await walletOf(u.userId), 500, 'the wallet part is back');
-  assert.equal(await bonusOf(u.userId), 100, 'the bonus part is back');
-  assert.equal((await matchRow(id)).status, 0, 'the match is closed');
+  // Three runs in a row all fail. No money moves and nothing is closed.
+  for (let i = 0; i < 3; i += 1) {
+    await withFailingSettle(id, () => CoinFlipService.settleEligibleMatch({ thenCreateNext: false }).catch(() => {}));
+  }
+  assert.equal((await matchRow(id)).status, 1, 'still open');
+  assert.equal(await walletOf(u.userId), 430, 'the stake is not given back');
+  assert.equal(await bonusOf(u.userId), 70);
+  assert.equal((await creditRows(id)).length, 0, 'no credit of any kind was written');
   const [[bet]] = await q('SELECT status FROM tbl_coin_bet WHERE bet_id = ?', [u.betId]);
-  assert.equal(bet.status, 0, 'the bet is closed');
-  const credits = await creditRows(id);
-  assert.equal(credits.length, 1);
-  assert.equal(credits[0].t_status, 'Refund');
+  assert.equal(bet.status, 1, 'the bet is still active');
 
-  // running it again changes nothing
-  await withFailingSettle(id, () => CoinFlipService.settleEligibleMatch({ thenCreateNext: false }).catch(() => {}));
-  assert.equal(await walletOf(u.userId), 500, 'a repeat run never refunds twice');
-  assert.equal(await bonusOf(u.userId), 100);
-  assert.equal((await creditRows(id)).length, 1);
-});
-
-test('a bet that already has a credit is never refunded again', async () => {
-  const id = await makeMatch(-200);
-  const u = await makeBettor(id, { wallet: 100, bonus: 0, prediction: 'Head' });
-  // the admin already refunded it by hand
-  await q(`INSERT INTO tbl_transaction_history (bet_id, match_id, coin_match_id, user_id, credit_amount, total_amount, type, t_status, transaction_date)
-           VALUES (?, ?, ?, ?, 100, 500, 'Credit', 'Cancel', NOW())`, [u.betId, id, id, u.userId]);
-  await withFailingSettle(id, () => CoinFlipService.settleEligibleMatch({ thenCreateNext: false }).catch(() => {}));
-  assert.equal(await walletOf(u.userId), 500, 'no second refund on top of the manual one');
-  assert.equal((await creditRows(id)).length, 1);
+  // When settling works again, the match is settled normally (Head wins).
+  await CoinFlipService.settleEligibleMatch({ thenCreateNext: false });
+  assert.equal((await matchRow(id)).status, 2);
+  assert.equal(await walletOf(u.userId), 430 + 190, 'the win is paid: stake plus 90% of the 100 staked');
 });
 
 test('paying that stops partway keeps the result, pays the rest on the next run, and never refunds the losers', async () => {
