@@ -684,14 +684,6 @@ class CoinFlipModel {
         return rows;
     }
 
-    static async getMatchById(matchId, connection) {
-        const [rows] = await exec(connection).query(
-            `SELECT * FROM tbl_upcoming_match_coinflip WHERE id = ? LIMIT 1`,
-            [matchId]
-        );
-        return rows[0] || null;
-    }
-
     // The money tables cannot roll back, so when paying stops partway the match is put
     // back to open WITH its result kept: the next run pays only the winners not paid yet
     // (every payout row is guarded against repeats) and never draws a second result.
@@ -700,70 +692,6 @@ class CoinFlipModel {
             `UPDATE tbl_upcoming_match_coinflip SET status = 1 WHERE id = ? AND status = 2`,
             [matchId]
         );
-    }
-
-    // Bets on a match that still have to be given back: active, and with no credit of
-    // any kind (win or refund) already written for that bet, so a repeat run can never
-    // pay one bet twice. The wallet and bonus parts come from the bet's own report row.
-    static async getBetsToRefund(matchId, connection) {
-        const query = `
-            SELECT b.bet_id, b.user_id, b.amount,
-                   r.bet_from_wallet, r.bet_from_bonus
-            FROM tbl_coin_bet b
-            LEFT JOIN tbl_coin_report r ON r.bet_id = b.bet_id
-            WHERE b.match_id = ? AND b.status = 1
-              AND NOT EXISTS (
-                  SELECT 1 FROM tbl_transaction_history t
-                  WHERE t.bet_id = b.bet_id AND t.coin_match_id = b.match_id AND t.type = 'Credit'
-              )
-            ORDER BY b.bet_id ASC
-        `;
-        const [rows] = await logQuery(
-            'getBetsToRefund',
-            query,
-            [matchId],
-            () => exec(connection).query(query, [matchId])
-        );
-        return rows;
-    }
-
-    static async insertRefundTransaction({ betId, matchId, userId, amount, totalAmount }, connection) {
-        const istTime = moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
-        await exec(connection).query(
-            `INSERT INTO tbl_transaction_history
-             (bet_id, match_id, coin_match_id, user_id, credit_amount, total_amount, type, t_status, transaction_date)
-             VALUES (?, ?, ?, ?, ?, ?, 'Credit', 'Refund', ?)`,
-            [betId, matchId, matchId, userId, amount, totalAmount, istTime]
-        );
-    }
-
-    static async insertRefundBonus({ betId, matchId, userId, amount, totalBonus }, connection) {
-        const istTime = moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
-        await exec(connection).query(
-            // match_id only: some databases have no coin_match_id column on this table
-            // (the admin panel's own match-cancel refund writes it the same way).
-            `INSERT INTO tbl_bonus_history
-             (user_id, bet_id, match_id, bonusID, credit_bonus, total_bonus, bonus_type, bonus_status, created_date)
-             VALUES (?, ?, ?, 0, ?, ?, 'Credit', 'Refund', ?)`,
-            [userId, betId, matchId, amount, totalBonus, istTime]
-        );
-    }
-
-    static async closeRefundedBet(betId, connection) {
-        await exec(connection).query(
-            `UPDATE tbl_coin_bet SET status = 0 WHERE bet_id = ? AND status = 1`,
-            [betId]
-        );
-    }
-
-    // status 0 (not 2): the match has no result, so it must not appear among the settled
-    // matches, and the admin's cancel button only shows for open (status 1) matches.
-    static async closeRefundedMatch(matchId, connection) {
-        const [res] = await exec(connection).query(
-            `UPDATE tbl_upcoming_match_coinflip SET status = 0 WHERE id = ? AND status = 1`,
-            [matchId]
-        );
-        return res.affectedRows > 0;
     }
 
     static async updateMatchResult(matchId, result, connection) {

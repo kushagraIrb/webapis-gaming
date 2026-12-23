@@ -17,9 +17,7 @@ const WAITING_MATCH_MAX_SECONDS = 60;
 // The most a settle-and-create call waits for settling before it creates the next match
 // anyway (the game must never stop making matches).
 const SETTLE_WAIT_SECONDS = 10;
-// A match still unsettled this long after its time is refunded and closed.
-const FAILED_MATCH_REFUND_AFTER_SECONDS = 180;
-// Open matches later than this are old leftovers, not retried or refunded automatically.
+// Open matches later than this are old leftovers, not retried automatically.
 const OVERDUE_LOOKBACK_SECONDS = 30 * 60;
 
 class CoinFlipService {
@@ -713,8 +711,9 @@ class CoinFlipService {
 
   // Settles every open match that is due, oldest first, so a match that missed its turn
   // (an error, a slow run) is picked up again by the next run instead of being forgotten.
-  // A match that still cannot be settled FAILED_MATCH_REFUND_AFTER_SECONDS after its time
-  // is refunded and closed. Returns the newest { match, result } settled, or null.
+  // A match that keeps failing is retried on every run until it is OVERDUE_LOOKBACK_SECONDS
+  // late; after that it is left for a manual check. Returns the newest { match, result }
+  // settled, or null.
   static async _settleOpenMatches(connection, now) {
     const sinceDate = now.clone().subtract(1, 'day').format('YYYY-MM-DD');
     const openMatches = await coinFlipModel.getOpenMatchesSince(sinceDate);
@@ -740,16 +739,6 @@ class CoinFlipService {
         // _settleMatch has already logged the reason. Remember the first failure and
         // carry on with the other matches.
         if (!firstError) firstError = error;
-
-        if (-secondsToGo >= FAILED_MATCH_REFUND_AFTER_SECONDS) {
-          try {
-            await this._refundUnsettledMatch(match, connection, now);
-          } catch (refundError) {
-            const message = `Service: refund of unsettled match ${match.id} failed - ` + refundError.message;
-            console.error(message);
-            logger.error(message, { stack: refundError.stack });
-          }
-        }
       }
     }
 
@@ -757,68 +746,6 @@ class CoinFlipService {
 
     if (firstError && !lastSettled) throw firstError;
     return lastSettled;
-  }
-
-  // Gives every bet on a match that could not be settled its stake back (wallet part to
-  // the wallet, bonus part to the bonus), then closes the match. Safe to run again: a bet
-  // that already has any credit written for it, or is already closed, is skipped.
-  static async _refundUnsettledMatch(match, connection, now) {
-    // Only a match that never got a result is refunded. One with a result is half paid:
-    // its losers must not get their stake back, so it stays open for the retry above.
-    const fresh = await coinFlipModel.getMatchById(match.id, connection);
-    if (!fresh || fresh.status !== 1) return { refunded: 0, total: 0 };
-    if (typeof fresh.final_result === 'string' && fresh.final_result.trim() !== '') {
-      const message = `[coin-flip] Match ${match.id} has a result (${fresh.final_result}) but paying its winners keeps failing: left open, needs a manual check. Not refunded.`;
-      console.error(message);
-      logger.error(message);
-      return { refunded: 0, total: 0 };
-    }
-    const bets = await coinFlipModel.getBetsToRefund(match.id, connection);
-    let refunded = 0;
-    let total = 0;
-
-    for (const bet of bets) {
-      const amount = parseFloat(bet.amount) || 0;
-      const fromBonus = bet.bet_from_bonus == null ? 0 : parseFloat(bet.bet_from_bonus) || 0;
-      // No report row: the whole stake came from the wallet.
-      const fromWallet = bet.bet_from_wallet == null ? amount : parseFloat(bet.bet_from_wallet) || 0;
-
-      await connection.beginTransaction();
-      try {
-        // Same per-user lock a new bet takes, so a refund cannot interleave with this
-        // user placing a bet and read a stale balance.
-        await coinFlipModel.lockUserForBetting(connection, bet.user_id);
-
-        if (fromWallet > 0) {
-          const wallet = await coinFlipModel.getLatestWalletForUpdate(connection, bet.user_id);
-          await coinFlipModel.insertRefundTransaction({
-            betId: bet.bet_id, matchId: match.id, userId: bet.user_id,
-            amount: fromWallet, totalAmount: wallet.amount + fromWallet,
-          }, connection);
-        }
-        if (fromBonus > 0) {
-          const bonus = await coinFlipModel.getLatestBonusForUpdate(connection, bet.user_id);
-          await coinFlipModel.insertRefundBonus({
-            betId: bet.bet_id, matchId: match.id, userId: bet.user_id,
-            amount: fromBonus, totalBonus: bonus + fromBonus,
-          }, connection);
-        }
-        await coinFlipModel.closeRefundedBet(bet.bet_id, connection);
-        await connection.commit();
-      } catch (error) {
-        try { await connection.rollback(); } catch { /* connection may be broken */ }
-        throw error;
-      }
-      refunded += 1;
-      total += amount;
-    }
-
-    await coinFlipModel.closeRefundedMatch(match.id, connection);
-
-    const message = `[coin-flip] Match ${match.id} could not be settled within ${FAILED_MATCH_REFUND_AFTER_SECONDS}s of its time: refunded ${refunded} bet(s), total ${total}, and closed the match.`;
-    console.warn(message);
-    logger.warn(message);
-    return { refunded, total };
   }
 
   // Decides the result of one finished match and pays its winners. Called with the
