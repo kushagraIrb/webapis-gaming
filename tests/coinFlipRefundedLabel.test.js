@@ -2,6 +2,7 @@
 // (services/coinFlipService.js, models/coinFlipModel.js)
 //
 // Run with:  node --test tests/coinFlipRefundedLabel.test.js
+// (several coin flip test files at once: add --test-concurrency=1, they share one local database)
 //
 // Needs the LOCAL gaming_rewamp database. Every test makes its own throwaway users (first name "CoinProbe") and
 // matches (match_name "CoinProbe Match") and removes them in `finally`. Any other open match in the last two days is
