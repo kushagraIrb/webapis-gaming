@@ -16,13 +16,6 @@ const { logQuery } = require('../helpers/dbLogger');
 */
 const exec = (connection) => connection || db.promise();
 
-// A bet that was refunded because its match was cancelled (done by hand by an admin): the bet was
-// closed (status 0) and a Credit row exists for it. The ledger lookup is by the indexed bet_id, and coin_match_id keeps a regular bet with the same number out.
-const REFUNDED_BET_SQL = (b) => `(${b}.status = 0 AND EXISTS (
-    SELECT 1 FROM tbl_transaction_history rt
-    WHERE rt.bet_id = ${b}.bet_id AND rt.user_id = ${b}.user_id
-      AND rt.coin_match_id = ${b}.match_id AND rt.type = 'Credit'))`;
-
 class CoinFlipModel {
     static async getUserEligibilityData(userId) {
         const query = `
@@ -112,12 +105,10 @@ class CoinFlipModel {
 
     static async fetchUserPastResults(user_id) {
         const query = `
-            SELECT r.bet_amount, r.win_amount, r.inserted_date,
-                   IF(${REFUNDED_BET_SQL('b')}, 1, 0) AS refunded
-            FROM tbl_coin_report r
-            LEFT JOIN tbl_coin_bet b ON b.bet_id = r.bet_id
-            WHERE r.status = 1 AND r.user_id = ?
-            ORDER BY r.inserted_date DESC
+            SELECT bet_amount, win_amount, inserted_date
+            FROM tbl_coin_report
+            WHERE status = 1 AND user_id = ?
+            ORDER BY inserted_date DESC
             LIMIT 10
         `;
 
@@ -136,8 +127,7 @@ class CoinFlipModel {
                 b.amount, 
                 b.prediction, 
                 b.match_id, 
-                m.final_result,
-                IF(${REFUNDED_BET_SQL('b')}, 1, 0) AS refunded
+                m.final_result
             FROM tbl_coin_bet b
             JOIN tbl_upcoming_match_coinflip m ON b.match_id = m.id
             WHERE b.user_id = ?
@@ -1075,11 +1065,10 @@ class CoinFlipModel {
                 SELECT 
                     m.match_title, m.match_date, m.match_time,
                     CASE 
-                        WHEN ${REFUNDED_BET_SQL('b')} THEN 'Refunded'
                         WHEN m.final_result = b.prediction THEN 'Win'
                         ELSE 'Loss'
                     END AS bet_status,
-                    IF(${REFUNDED_BET_SQL('b')}, 'Cancelled', m.final_result) AS final_result,
+                    m.final_result,
                     b.amount,
                     b.prediction,
                     b.bet_date

@@ -92,8 +92,7 @@ class CoinFlipService {
       // Convert win_amount to 'Win' or 'Loss'
       const formattedResults = results.map((item) => ({
         bet_amount: item.bet_amount,
-        // A refunded bet (its match was cancelled) is neither a win nor a loss.
-        result: item.refunded ? 'Refunded' : item.win_amount > 0 ? 'Win' : 'Loss',
+        result: item.win_amount > 0 ? 'Win' : 'Loss',
         inserted_date: item.inserted_date
       }));
 
@@ -108,16 +107,6 @@ class CoinFlipService {
       const history = await coinFlipModel.fetchUserBetHistory(user_id);
 
       return history.map(item => {
-        // The match never got a result and the stake was returned: show that, not "Pending".
-        if (item.refunded) {
-          return {
-            amount: item.amount,
-            prediction: item.prediction,
-            final_result: 'Cancelled',
-            result: 'Refunded'
-          };
-        }
-
         const isPending = !item.final_result || item.final_result.trim() === '';
 
         const final_result = isPending ? 'Pending' : item.final_result;
