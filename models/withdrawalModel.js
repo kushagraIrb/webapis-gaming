@@ -1,5 +1,6 @@
 const db = require('../config/database');
 const moment = require('moment');
+const { hasRequestedAt } = require('../helpers/withdrawalRequestedAt');
 
 class WithdrawalModel {
     // Get last withdrawal Date for a user
@@ -28,7 +29,10 @@ class WithdrawalModel {
         // Get the current time in IST
         const istTime = moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
 
-        const query = `INSERT INTO tbl_withdrawal (user_id, bank_name, account_number, ifsc, holder_name, pan_number, account_type, addhar_number, upi_id, phone_pay, g_pay, paytm, withdrawal_amount, withdrawal_option, withdrawal_text, cancel_reason, modified) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+        const hasTimes = await hasRequestedAt(db);
+        let query = `INSERT INTO tbl_withdrawal (user_id, bank_name, account_number, ifsc, holder_name, pan_number, account_type, addhar_number, upi_id, phone_pay, g_pay, paytm, withdrawal_amount, withdrawal_option, withdrawal_text, cancel_reason, modified) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+        // requested_at keeps the request time for good; `modified` can change later.
+        if (hasTimes) query = query.replace(', modified) VALUES (', ', modified, requested_at) VALUES (').replace(/\)$/, ',?)');
 
         try {
             const result = await db.promise().query(query, [
@@ -48,7 +52,8 @@ class WithdrawalModel {
                 withdrawalData.withdrawalOption,
                 withdrawalData.withdrawalText,
                 withdrawalData.withdrawalText,
-                istTime
+                istTime,
+                ...(hasTimes ? [istTime] : [])
             ]);
             return result[0]; // Return the insert result
         } catch (error) {
@@ -110,7 +115,9 @@ class WithdrawalModel {
 
     // Fetch withdrawal data based on page & perPage
     static async getWithdrawals(userId, perPage, page) {
-        const query = `SELECT id, transactionID, screen_short, account_number, ifsc, withdrawal_amount, status, modified, cancelBy, cancel_reason, cancel_reason AS reason 
+        // The history shows the date the user asked, whatever happened to the row afterwards.
+        const requested = (await hasRequestedAt(db)) ? 'COALESCE(requested_at, modified) AS modified' : 'modified';
+        const query = `SELECT id, transactionID, screen_short, account_number, ifsc, withdrawal_amount, status, ${requested}, cancelBy, cancel_reason, cancel_reason AS reason 
                     FROM tbl_withdrawal 
                     WHERE user_id = ? 
                     ORDER BY id DESC 
@@ -216,7 +223,10 @@ class WithdrawalModel {
         // Get the current time in IST
         const istTime = moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
 
-        const query = `INSERT INTO tbl_withdrawal (user_id, bank_name, account_number, ifsc, holder_name, pan_number, account_type, addhar_number, upi_id, phone_pay, g_pay, paytm, withdrawal_amount, charge_percent, withdrawal_option, withdrawal_text, cancel_reason, fast_withdrawal, modified) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,?)`;
+        const hasTimes = await hasRequestedAt(db);
+        let query = `INSERT INTO tbl_withdrawal (user_id, bank_name, account_number, ifsc, holder_name, pan_number, account_type, addhar_number, upi_id, phone_pay, g_pay, paytm, withdrawal_amount, charge_percent, withdrawal_option, withdrawal_text, cancel_reason, fast_withdrawal, modified) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1,?)`;
+        // requested_at keeps the request time for good; `modified` can change later.
+        if (hasTimes) query = query.replace(', modified) VALUES (', ', modified, requested_at) VALUES (').replace(/\)$/, ',?)');
 
         try {
             const result = await db.promise().query(query, [
@@ -237,7 +247,8 @@ class WithdrawalModel {
                 withdrawalData.withdrawalOption,
                 withdrawalData.withdrawalText,
                 withdrawalData.withdrawalText,
-                istTime
+                istTime,
+                ...(hasTimes ? [istTime] : [])
             ]);
             return result[0]; // Return the insert result
         } catch (error) {
