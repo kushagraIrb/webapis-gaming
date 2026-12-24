@@ -1,5 +1,8 @@
 const { logger } = require('../logger');
 const bankAssignmentService = require('../services/bankAssignmentService');
+const impsAssignmentService = require('../services/impsAssignmentService');
+const { METHODS } = require('../helpers/depositMethod');
+const bankAssignmentModel = require('../models/bankAssignmentModel');
 
 // Deposit page, Step 1 and Step 2: which bank account the user is shown, switching it, picking an earlier one.
 // Errors with a statusCode/code come from the service on purpose (the page reacts to `code`); anything else is a 500.
@@ -12,9 +15,28 @@ function sendError(res, error, what) {
 }
 
 class BankAssignmentController {
-    // POST /deposit/bank-account/assign   { amount }
+    // GET /deposit/payment-methods   (which choices the deposit page shows)
+    async methods(req, res) {
+        try {
+            const imps = await impsAssignmentService.offered(req.user_id);
+            const bonus_percent = imps ? Number((await bankAssignmentModel.getSettings()).imps_bonus_percent) : 0;
+            return res.status(200).send({ status: true, data: { imps, bonus_percent } });
+        } catch (error) {
+            return sendError(res, error, 'methods');
+        }
+    }
+
+    // POST /deposit/bank-account/assign   { amount, method? }   (method: 'upi', the default, or 'imps')
     async assign(req, res) {
         try {
+            const method = (req.body && req.body.method) || METHODS.UPI;
+            if (!Object.values(METHODS).includes(method)) {
+                return res.status(400).send({ status: false, code: 'INVALID_METHOD', message: 'Unknown payment method' });
+            }
+            if (method === METHODS.IMPS) {
+                const data = await impsAssignmentService.assign(req.user_id, req.body.amount);
+                return res.status(200).send({ status: true, message: 'Bank account fetched successfully', data });
+            }
             const result = await bankAssignmentService.assign(req.user_id, req.body && req.body.amount);
             if (!result.configured) {
                 // not set up yet: same answer the old call gives, no assignment

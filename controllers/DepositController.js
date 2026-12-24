@@ -78,8 +78,9 @@ class DepositController {
         } catch (error) {
             logger.error(`Error saving deopsit: ${error.message}`, { stack: error.stack });
             
-            return res.status(500).send({
+            return res.status(error.code === 'IMPS_EXPIRED' ? error.statusCode : 500).send({
                 status: false,
+                code: error.code === 'IMPS_EXPIRED' ? error.code : undefined,
                 message: error.message,
             });
         }

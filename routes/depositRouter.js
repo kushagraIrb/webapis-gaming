@@ -15,6 +15,7 @@ router.use(express.json());
 router.use(authenticateToken);
 
 router.get('/history', depositController.fetchDepositHistory);
+router.get('/payment-methods', bankAssignmentController.methods);
 router.get('/bank-account/:depositAmount', depositController.getBankAccountByValue);
 router.post('/bank-account/assign', bankAssignmentController.assign);
 router.post('/bank-account/shown', bankAssignmentController.shown);

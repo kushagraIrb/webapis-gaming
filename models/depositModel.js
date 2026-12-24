@@ -1,4 +1,5 @@
 const db = require('../config/database');
+const { methodFilter } = require('../helpers/depositMethod');
 const moment = require('moment');
 
 class DepositModel {
@@ -33,8 +34,10 @@ class DepositModel {
     // Fetch Admin Bank Account based on the deposit amount
     static async fetchBankAccountByValue(depositAmount) {
         try {
-            // Initial query to find a matching bank account
-            let query = `SELECT * FROM tbl_bank_details WHERE ? BETWEEN min_value AND max_value AND status = 1 AND chosen_flag = 0 ORDER BY id ASC LIMIT 1`;
+            // Initial query to find a matching bank account. This rotation is the UPI one: an IMPS account is never
+            // part of it
+            const upiOnly = await methodFilter(db.promise(), 'deposit_method');
+            let query = `SELECT * FROM tbl_bank_details WHERE ? BETWEEN min_value AND max_value AND status = 1 AND chosen_flag = 0${upiOnly} ORDER BY id ASC LIMIT 1`;
 
             const [rows] = await db.promise().query(query, [parseFloat(depositAmount)]);
 
@@ -42,7 +45,7 @@ class DepositModel {
 
             // If no matching bank account is found, reset chosen_flag and try again
             if (!data) {
-                const resetQuery = `UPDATE tbl_bank_details SET chosen_flag = 0 WHERE ? BETWEEN min_value AND max_value`;
+                const resetQuery = `UPDATE tbl_bank_details SET chosen_flag = 0 WHERE ? BETWEEN min_value AND max_value${upiOnly}`;
                 await db.promise().query(resetQuery, [parseFloat(depositAmount)]);
 
                 // Retry the query after resetting chosen_flag
@@ -125,7 +128,9 @@ class DepositModel {
         // Get the current time in IST
         const istTime = moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
 
-        const query = `INSERT INTO tbl_deposit_list (deposit_id, deposit_amount, deposit_amount_step1, deposit_date, deposit_screenshot, bank_owner_name, status, user_id, approved_date) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`;
+        // the column defaults to 'upi', so a UPI deposit is written exactly as before
+        const imps = data.deposit_method === 'imps';
+        const query = `INSERT INTO tbl_deposit_list (deposit_id, deposit_amount, deposit_amount_step1, deposit_date, deposit_screenshot, bank_owner_name, status, user_id, approved_date${imps ? ', deposit_method' : ''}) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?${imps ? ", 'imps'" : ''})`;
         const values = [
             data.deposit_id,
             data.deposit_amount,
@@ -286,7 +291,7 @@ class DepositModel {
         // Get the current time in IST
         const istTime = moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
 
-        const query = `INSERT INTO tbl_transaction_history (transaction_pk, transaction_id, user_id, credit_amount, total_amount, type, t_status, transaction_date, current_bonus_league_id) VALUES (?, ?, ?, ?, ?, 'Credit', 'Deposit', ?, ?)`;
+        let query = `INSERT INTO tbl_transaction_history (transaction_pk, transaction_id, user_id, credit_amount, total_amount, type, t_status, transaction_date, current_bonus_league_id) VALUES (?, ?, ?, ?, ?, 'Credit', 'Deposit', ?, ?)`;
         const values = [
             data.transaction_pk,
             data.transaction_id,
@@ -297,6 +302,13 @@ class DepositModel {
             data.bonus_league_id
         ];
 
+        // IMPS bonus: its own line, written by the same statement as the deposit (the table has no transactions)
+        if (data.imps_bonus > 0) {
+            query += `, (?, ?, ?, ?, ?, 'Credit', 'IMPS Bonus', ?, ?)`;
+            const total = Math.round((Number(data.total_amount) + data.imps_bonus) * 100) / 100;
+            values.push(data.transaction_pk, data.transaction_id, data.userId, data.imps_bonus, total, istTime, data.bonus_league_id);
+        }
+
         try {
             const [result] = await db.promise().query(query, values);
             return result;
@@ -304,6 +316,15 @@ class DepositModel {
             console.error('Error saving transaction history:', error.message);
             throw new Error('Failed to save transaction history to the database');
         }
+    }
+
+    // One record per IMPS deposit that gets the bonus (deposit_list_id is unique)
+    static async recordImpsBonus({ depositListId, userId, percent, amount }) {
+        const istTime = moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
+        await db.promise().query(
+            'INSERT INTO tbl_deposit_bonus (deposit_list_id, user_id, percent, amount, created_at) VALUES (?, ?, ?, ?, ?)',
+            [depositListId, userId, percent, amount, istTime]
+        );
     }
 
     // Update user highlight row

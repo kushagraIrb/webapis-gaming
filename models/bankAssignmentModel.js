@@ -1,10 +1,14 @@
 const db = require('../config/database');
 const moment = require('moment-timezone');
+const { methodFilter, hasDepositMethod } = require('../helpers/depositMethod');
 
 // All SQL of the Bank Account Assignment feature (tables created by gamingAdminNode/migrations/20261023-*.sql).
 // Every function takes the connection it must run on, because the service runs a whole assignment inside one
 // transaction under a row lock. Times are IST wall-clock strings (YYYY-MM-DD HH:mm:ss), written and compared
 // as strings; DATETIME columns that are read back are formatted in SQL so no timezone conversion can creep in.
+//
+// Payment method: every lookup of ranges, accounts and assignments is limited to one method ('upi' unless the
+// caller says otherwise), so an IMPS account or assignment can never serve a UPI request.
 
 const FMT = (col) => `DATE_FORMAT(${col}, '%Y-%m-%d %H:%i:%s')`;
 const ASSIGNMENT_COLS = `id, user_id, bank_id, amount, source, chain_id, tried_bank_ids, status,
@@ -20,6 +24,11 @@ const DEFAULT_SETTINGS = {
     min_volume_amount: 50000,
     switch_cooldown_seconds: 2,
     previous_accounts_shown: 2,
+    // an IMPS account is held by one user at a time; its hold times are separate from UPI's
+    imps_assignment_minutes: 30,
+    imps_assignment_max_minutes: 120,
+    // added to the wallet with every IMPS deposit
+    imps_bonus_percent: 2,
 };
 const SETTINGS_TTL_MS = 60 * 1000;
 let settingsCache = { at: 0, value: DEFAULT_SETTINGS };
@@ -54,9 +63,10 @@ class BankAssignmentModel {
     // Until then (for example right after the migrations ran) the deposit page keeps using the old rotation.
     static async isConfigured() {
         try {
+            const upiOnly = await methodFilter(db.promise(), 'r.deposit_method');
             const [rows] = await db.promise().query(
                 `SELECT 1 FROM tbl_ba_range r JOIN tbl_ba_account a ON a.range_id = r.id AND a.role = 'RANGE'
-                 WHERE r.status = 1 LIMIT 1`
+                 WHERE r.status = 1${upiOnly} LIMIT 1`
             );
             return rows.length > 0;
         } catch (error) {
@@ -65,10 +75,11 @@ class BankAssignmentModel {
         }
     }
 
-    static async findRangeForAmount(conn, amount) {
+    static async findRangeForAmount(conn, amount, method = 'upi') {
+        const sameMethod = await methodFilter(conn, 'deposit_method', method);
         const [rows] = await conn.query(
             `SELECT id, name, min_amount, max_amount FROM tbl_ba_range
-             WHERE status = 1 AND ? BETWEEN min_amount AND max_amount ORDER BY id LIMIT 1`,
+             WHERE status = 1 AND ? BETWEEN min_amount AND max_amount${sameMethod} ORDER BY id LIMIT 1`,
             [amount]
         );
         return rows[0] || null;
@@ -84,11 +95,12 @@ class BankAssignmentModel {
     }
 
     // Enabled accounts of a range with today's counted total and the amounts currently held by live assignments
-    static async rangeAccounts(conn, rangeId, today, now) {
+    static async rangeAccounts(conn, rangeId, today, now, method = 'upi') {
+        const sameMethod = await methodFilter(conn, 'b.deposit_method', method);
         const [rows] = await conn.query(
             `SELECT a.bank_id AS bankId, a.daily_limit AS dailyLimit, UNIX_TIMESTAMP(a.last_assigned_at) AS lastAssigned
              FROM tbl_ba_account a
-             JOIN tbl_bank_details b ON b.id = a.bank_id AND b.status = 1
+             JOIN tbl_bank_details b ON b.id = a.bank_id AND b.status = 1${sameMethod}
              WHERE a.role = 'RANGE' AND a.range_id = ?`,
             [rangeId]
         );
@@ -122,10 +134,11 @@ class BankAssignmentModel {
         }));
     }
 
-    static async universalAccounts(conn) {
+    static async universalAccounts(conn, method = 'upi') {
+        const sameMethod = await methodFilter(conn, 'b.deposit_method', method);
         const [rows] = await conn.query(
             `SELECT a.bank_id AS bankId, UNIX_TIMESTAMP(a.last_assigned_at) AS lastAssigned
-             FROM tbl_ba_account a JOIN tbl_bank_details b ON b.id = a.bank_id AND b.status = 1
+             FROM tbl_ba_account a JOIN tbl_bank_details b ON b.id = a.bank_id AND b.status = 1${sameMethod}
              WHERE a.role = 'UNIVERSAL'`
         );
         return rows.map((r) => ({ bankId: r.bankId, lastAssignedAt: r.lastAssigned == null ? null : Number(r.lastAssigned) }));
@@ -134,8 +147,9 @@ class BankAssignmentModel {
     // How an account is set up and whether it can be used for this amount right now (a paused account still counts
     // as usable here: a user who already holds it keeps it)
     static async getAccountState(conn, bankId) {
+        const methodColumn = (await hasDepositMethod(conn)) ? 'b.deposit_method' : "'upi'";
         const [rows] = await conn.query(
-            `SELECT b.id AS bankId, b.status AS bankStatus, a.role, a.range_id AS rangeId, a.daily_limit AS dailyLimit,
+            `SELECT b.id AS bankId, b.status AS bankStatus, ${methodColumn} AS method, a.role, a.range_id AS rangeId, a.daily_limit AS dailyLimit,
                     r.status AS rangeStatus, r.min_amount AS minAmount, r.max_amount AS maxAmount
              FROM tbl_bank_details b
              LEFT JOIN tbl_ba_account a ON a.bank_id = b.id
@@ -159,10 +173,11 @@ class BankAssignmentModel {
 
     // ── assignments ─────────────────────────────────────────────────────────────
 
-    static async findLiveAssignment(conn, userId, now, lock = false) {
+    static async findLiveAssignment(conn, userId, now, lock = false, method = 'upi') {
+        const sameMethod = await methodFilter(conn, 'deposit_method', method);
         const [rows] = await conn.query(
             `SELECT ${ASSIGNMENT_COLS} FROM tbl_ba_assignment
-             WHERE user_id = ? AND status = 'LIVE' AND valid_until > ? AND hard_until > ?
+             WHERE user_id = ? AND status = 'LIVE' AND valid_until > ? AND hard_until > ?${sameMethod}
              ORDER BY id DESC LIMIT 1 ${lock ? 'FOR UPDATE' : ''}`,
             [userId, now, now]
         );
@@ -186,11 +201,13 @@ class BankAssignmentModel {
     }
 
     static async insertAssignment(conn, a) {
+        // an IMPS assignment also takes the account for this user alone (UNIQUE exclusive_bank_id)
+        const imps = a.method === 'imps';
         const [result] = await conn.query(
             `INSERT INTO tbl_ba_assignment
-               (user_id, bank_id, amount, source, chain_id, tried_bank_ids, status, shown_at, last_seen_at, valid_until, hard_until, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, 'LIVE', ?, ?, ?, ?, ?)`,
-            [a.userId, a.bankId, a.amount, a.source, a.chainId || null, a.tried || null, a.shownAt || null, a.now, a.validUntil, a.hardUntil, a.now]
+               (user_id, bank_id, amount, source, chain_id, tried_bank_ids, status, shown_at, last_seen_at, valid_until, hard_until, created_at${imps ? ', deposit_method, exclusive_bank_id' : ''})
+             VALUES (?, ?, ?, ?, ?, ?, 'LIVE', ?, ?, ?, ?, ?${imps ? ", 'imps', ?" : ''})`,
+            [a.userId, a.bankId, a.amount, a.source, a.chainId || null, a.tried || null, a.shownAt || null, a.now, a.validUntil, a.hardUntil, a.now, ...(imps ? [a.bankId] : [])]
         );
         if (!a.chainId) await conn.query('UPDATE tbl_ba_assignment SET chain_id = id WHERE id = ?', [result.insertId]);
         // milliseconds, so a burst of users within one second still rotates fairly. Stamped now (we hold the locks), not
@@ -222,13 +239,75 @@ class BankAssignmentModel {
     }
 
     // Accounts this user has actually seen (Step 2 loaded), newest first, one row per account
-    static async shownBankIds(conn, userId, scan = 30) {
+    static async shownBankIds(conn, userId, scan = 30, method = 'upi') {
+        const sameMethod = await methodFilter(conn, 'deposit_method', method);
         const [rows] = await conn.query(
             `SELECT bank_id, MAX(shown_at) AS last_shown FROM tbl_ba_assignment
-             WHERE user_id = ? AND shown_at IS NOT NULL GROUP BY bank_id ORDER BY last_shown DESC LIMIT ?`,
+             WHERE user_id = ? AND shown_at IS NOT NULL${sameMethod} GROUP BY bank_id ORDER BY last_shown DESC LIMIT ?`,
             [userId, scan]
         );
         return rows.map((r) => r.bank_id);
+    }
+
+    // ── IMPS: one user per account ───────────────────────────────────────────────
+
+    // Makes all IMPS selections run one after the other (there are only a few dozen IMPS accounts)
+    static async lockImps(conn) {
+        await conn.query("SELECT setting_key FROM tbl_ba_setting WHERE setting_key = 'imps_bonus_percent' FOR UPDATE");
+    }
+
+    // Frees every account whose holder is done with it: submitted, replaced or out of time
+    static async releaseStaleImpsHolds(conn, now) {
+        await conn.query(
+            `UPDATE tbl_ba_assignment SET status = IF(status = 'LIVE', 'EXPIRED', status), exclusive_bank_id = NULL
+              WHERE exclusive_bank_id > 0 AND (status <> 'LIVE' OR valid_until <= ? OR hard_until <= ?)`,
+            [now, now]
+        );
+    }
+
+    static async releaseImpsHold(conn, assignmentId, status) {
+        await conn.query('UPDATE tbl_ba_assignment SET status = ?, exclusive_bank_id = NULL WHERE id = ?', [status, assignmentId]);
+    }
+
+    // Has at least one IMPS account been set up to be given to users?
+    static async impsIsSetUp() {
+        const [rows] = await db.promise().query(
+            `SELECT 1 FROM tbl_ba_account a
+               JOIN tbl_bank_details b ON b.id = a.bank_id AND b.status = 1 AND b.deposit_method = 'imps'
+               LEFT JOIN tbl_ba_range r ON r.id = a.range_id
+              WHERE a.role = 'UNIVERSAL' OR (r.status = 1 AND r.deposit_method = 'imps') LIMIT 1`
+        );
+        return rows.length > 0;
+    }
+
+    // Accounts held by somebody else (call releaseStaleImpsHolds first)
+    static async impsBusyBankIds(conn, userId) {
+        const [rows] = await conn.query(
+            'SELECT exclusive_bank_id AS bankId FROM tbl_ba_assignment WHERE exclusive_bank_id > 0 AND user_id <> ?',
+            [userId]
+        );
+        return rows.map((r) => r.bankId);
+    }
+
+    // IMPS accounts this user has paid into (deposits that are not fake or rejected), latest payment first
+    static async impsUsedBankIds(conn, userId) {
+        const [rows] = await conn.query(
+            `SELECT e.bank_id AS bankId, MAX(e.id) AS latest
+               FROM tbl_ba_deposit_entry e
+               JOIN tbl_bank_details b ON b.id = e.bank_id AND b.deposit_method = 'imps'
+               LEFT JOIN tbl_deposit_list d ON d.id = e.deposit_list_id
+              WHERE e.user_id = ? AND e.state = 'COUNTED' AND (d.id IS NULL OR (d.fake_deposit = 0 AND d.status <> 2))
+              GROUP BY e.bank_id ORDER BY latest DESC`,
+            [userId]
+        );
+        return rows.map((r) => r.bankId);
+    }
+
+    // 'upi' or 'imps'; null when this user has no such assignment
+    static async getAssignmentMethod(conn, id, userId) {
+        const column = (await hasDepositMethod(conn)) ? 'deposit_method' : "'upi'";
+        const [rows] = await conn.query(`SELECT ${column} AS method FROM tbl_ba_assignment WHERE id = ? AND user_id = ?`, [id, userId]);
+        return rows[0] ? rows[0].method : null;
     }
 
     static async insertIssueReport(conn, { userId, bankId, assignmentId, amount, reason, now }) {

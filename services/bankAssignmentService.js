@@ -62,11 +62,32 @@ class BankAssignmentService {
         };
     }
 
+    // The same clock with the IMPS hold times
+    static impsClock(settings) {
+        return this.clock({
+            ...settings,
+            assignment_minutes: settings.imps_assignment_minutes,
+            assignment_max_minutes: settings.imps_assignment_max_minutes,
+        });
+    }
+
+    static parseAmount(value) {
+        return parseAmount(value);
+    }
+
+    // "Switch account" and the earlier-accounts list exist for UPI only
+    static async refuseImps(conn, assignmentId, userId) {
+        if ((await model.getAssignmentMethod(conn, assignmentId, userId)) === 'imps') {
+            throw fail(400, 'IMPS_NO_SWITCH', 'The account cannot be changed for an IMPS deposit.');
+        }
+    }
+
     // Can this assignment's account still be used for this amount? A paused account (day limit reached because of
     // other users) is still fine for a user who already holds it.
-    static async accountUsable(conn, bankId, amount) {
+    static async accountUsable(conn, bankId, amount, method = 'upi') {
         const s = await model.getAccountState(conn, bankId);
         if (!s || s.bankStatus !== 1) return { usable: false, reason: 'DISABLED' };
+        if ((s.method || 'upi') !== method) return { usable: false, reason: 'NOT_MANAGED' };
         if (!s.role) return { usable: false, reason: 'NOT_MANAGED' };
         if (s.role === 'UNIVERSAL') return { usable: true, universal: true };
         if (s.rangeStatus !== 1) return { usable: false, reason: 'RANGE_DISABLED' };
@@ -107,7 +128,7 @@ class BankAssignmentService {
             if (out.length >= settings.previous_accounts_shown) break;
             if (bankId === currentBankId || tried.includes(bankId)) continue;
             const state = await model.getAccountState(conn, bankId);
-            if (!state || state.bankStatus !== 1 || state.role !== 'RANGE' || state.rangeStatus !== 1) continue;
+            if (!state || state.bankStatus !== 1 || state.method === 'imps' || state.role !== 'RANGE' || state.rangeStatus !== 1) continue;
             if (amount < Number(state.minAmount) || amount > Number(state.maxAmount)) continue;
             if (state.dailyLimit != null) {
                 const accounts = await model.rangeAccounts(conn, state.rangeId, clock.today, clock.now);
@@ -236,8 +257,10 @@ class BankAssignmentService {
 
     static async shown(userId, assignmentId) {
         const settings = await model.getSettings();
-        const clock = this.clock(settings);
+        const upiClock = this.clock(settings);
         return this.withTransaction(userId, async (conn) => {
+            const imps = (await model.getAssignmentMethod(conn, assignmentId, userId)) === 'imps';
+            const clock = imps ? this.impsClock(settings) : upiClock;
             const a = await model.getAssignment(conn, assignmentId, userId);
             if (!a || a.status !== 'LIVE' || a.valid_until <= clock.now || a.hard_until <= clock.now) {
                 throw fail(409, 'ASSIGNMENT_EXPIRED', 'This bank account is no longer reserved for you. Please start again.');
@@ -255,6 +278,7 @@ class BankAssignmentService {
         const reason = rawReason == null ? null : String(rawReason).trim().slice(0, 500) || null;
 
         const result = await this.withTransaction(userId, async (conn) => {
+            await this.refuseImps(conn, assignmentId, userId);
             const cur = await model.getAssignment(conn, assignmentId, userId);
             if (!cur || cur.status !== 'LIVE' || cur.valid_until <= clock.now || cur.hard_until <= clock.now) {
                 throw fail(409, 'ASSIGNMENT_EXPIRED', 'This bank account is no longer reserved for you. Please start again.');
@@ -337,6 +361,7 @@ class BankAssignmentService {
         const wanted = Number(bankId);
 
         return this.withTransaction(userId, async (conn) => {
+            await this.refuseImps(conn, assignmentId, userId);
             const cur = await model.getAssignment(conn, assignmentId, userId);
             if (!cur || cur.status !== 'LIVE' || cur.valid_until <= clock.now || cur.hard_until <= clock.now) {
                 throw fail(409, 'ASSIGNMENT_EXPIRED', 'This bank account is no longer reserved for you. Please start again.');
@@ -373,14 +398,17 @@ class BankAssignmentService {
     // Which account does this deposit belong to? Looked at BEFORE the deposit row is written (the holder name comes
     // from the account). Returns null when the feature is not configured or the user has no recent assignment (old
     // app build): the deposit is then saved the old way. A flag marks a deposit made after the account changed.
-    static async resolveForSave(userId, assignmentId) {
-        if (!(await model.isConfigured())) return null;
+    // `method` is the deposit's: an assignment of the other method is never used for it
+    static async resolveForSave(userId, assignmentId, method = 'upi') {
+        if (method === 'upi' && !(await model.isConfigured())) return null;
         const clock = this.clock(await model.getSettings());
         const conn = await model.getConnection();
         try {
             let a = null;
-            if (assignmentId) a = await model.getAssignment(conn, Number(assignmentId), userId);
-            if (!a) a = await model.findLiveAssignment(conn, userId, clock.now);
+            if (assignmentId && (await model.getAssignmentMethod(conn, Number(assignmentId), userId)) === method) {
+                a = await model.getAssignment(conn, Number(assignmentId), userId);
+            }
+            if (!a) a = await model.findLiveAssignment(conn, userId, clock.now, false, method);
             if (!a) return null;
             const ageHours = moment.tz(clock.now, FMT, 'Asia/Kolkata').diff(moment.tz(a.created_at, FMT, 'Asia/Kolkata'), 'hours', true);
             if (ageHours > GRACE_HOURS) return null;
@@ -393,7 +421,7 @@ class BankAssignmentService {
             else if (a.status === 'EXPIRED' || (a.status === 'LIVE' && (a.valid_until <= clock.now || a.hard_until <= clock.now))) {
                 flagReason = 'ASSIGNMENT_EXPIRED';
             } else if (a.status === 'LIVE') {
-                const check = await this.accountUsable(conn, a.bank_id, Number(a.amount));
+                const check = await this.accountUsable(conn, a.bank_id, Number(a.amount), method);
                 if (!check.usable) flagReason = 'ACCOUNT_UNUSABLE';
             }
             return { assignment: a, bank, flagReason };
@@ -438,5 +466,7 @@ class BankAssignmentService {
         return depositModel.fetchBankAccountByValue(amount);
     }
 }
+
+BankAssignmentService.FEATURE_KEY = FEATURE_KEY;
 
 module.exports = BankAssignmentService;

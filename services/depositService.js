@@ -5,6 +5,7 @@ const { logger } = require('../logger');
 const DepositAiAnalysisService = require('./depositAiAnalysisService');
 const OcrSettingModel = require('../models/ocrSettingModel');
 const BankAssignmentService = require('./bankAssignmentService');
+const bankAssignmentModel = require('../models/bankAssignmentModel');
 
 class DepositService {
     // Fetch deposit history or count for a user
@@ -290,11 +291,21 @@ class DepositService {
 
             // Bank Assignment: the account this deposit belongs to. The holder name comes from the account on the
             // server, not from the browser. Never blocks a deposit: on any problem it is saved the old way.
+            // An IMPS deposit counts as IMPS only when the server itself gave this user an IMPS account (the browser's
+            // word is not enough: IMPS deposits earn a bonus). So there a failed lookup stops the save.
+            const imps = depositData.deposit_method === 'imps';
             let bankCtx = null;
             try {
-                bankCtx = await BankAssignmentService.resolveForSave(userId, depositData.assignment_id);
+                bankCtx = await BankAssignmentService.resolveForSave(userId, depositData.assignment_id, imps ? 'imps' : 'upi');
             } catch (error) {
+                if (imps) throw error;
                 logger.error(`saveDeposit: bank assignment lookup failed user=${userId}: ${error.message}`, { stack: error.stack });
+            }
+            if (imps && !bankCtx) {
+                const err = new Error('Your IMPS account details have expired. Please go back, press Next and submit again.');
+                err.statusCode = 409;
+                err.code = 'IMPS_EXPIRED';
+                throw err;
             }
 
             // Prepare deposit data
@@ -305,7 +316,8 @@ class DepositService {
                 deposit_amount_step1,                     // user entered (always present)
                 deposit_date,
                 deposit_screenshot,
-                bank_owner_name: bankCtx && bankCtx.bank.name ? bankCtx.bank.name : bank_owner_name
+                bank_owner_name: bankCtx && bankCtx.bank.name ? bankCtx.bank.name : bank_owner_name,
+                deposit_method: imps ? 'imps' : 'upi',
             };
 
             // Save deposit
@@ -351,6 +363,10 @@ class DepositService {
                     bonus_league_id
                 };
 
+                if (imps) {
+                    transData.imps_bonus = await DepositService.addImpsBonus(depositListId, userId, parseFloat(deposit_amount_step1));
+                }
+
                 // Add transaction history
                 await depositModel.saveTransactionHistory(transData);
 
@@ -359,7 +375,9 @@ class DepositService {
 
                 return {
                     status: true,
-                    message: 'Deposit saved successfully and added to the wallet.',
+                    message: transData.imps_bonus > 0
+                        ? `Deposit saved successfully and added to the wallet, with an IMPS bonus of ₹${DepositService.formatInr(transData.imps_bonus)}.`
+                        : 'Deposit saved successfully and added to the wallet.',
                 };
             } else {
                 throw new Error('Something went wrong, please try again.');
@@ -370,6 +388,26 @@ class DepositService {
         }
     }
 
+
+    // Rupees as shown to the user: 10000 -> 10,000, 6.66 stays 6.66
+    static formatInr(amount) {
+        return Number(amount).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+    }
+
+    // The IMPS bonus for a saved deposit, recorded before it is credited. Returns the rupees to add, 0 when there is
+    // none. A failure is logged and never stops the deposit itself from reaching the wallet.
+    static async addImpsBonus(depositListId, userId, amount) {
+        try {
+            const percent = Number((await bankAssignmentModel.getSettings()).imps_bonus_percent);
+            const bonus = Math.round(amount * percent) / 100;
+            if (!(bonus > 0)) return 0;
+            await depositModel.recordImpsBonus({ depositListId, userId, percent, amount: bonus });
+            return bonus;
+        } catch (error) {
+            logger.error(`saveDeposit: IMPS bonus not given deposit_list_id=${depositListId} user=${userId}: ${error.message}`, { stack: error.stack });
+            return 0;
+        }
+    }
 
     // Save deposit log for a user
     static async depositLog(userId, depositData, file) {
