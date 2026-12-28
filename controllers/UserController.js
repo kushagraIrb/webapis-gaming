@@ -947,9 +947,20 @@ class UserController {
         }
     }
 
-    // Phone change in the Premium popup: send codes, send them again, check them. Errors carry their own status.
+    // Phone change in the Premium popup, in order: email code, check it, new number + its code, check it.
+    // Errors carry their own status.
+    async premiumPhoneEmail(req, res) {
+        return this.premiumPhoneStep(res, 'premiumPhoneEmail', () => premiumPhoneChange.startEmail(req.user_id, req));
+    }
+
+    async premiumPhoneEmailVerify(req, res) {
+        const body = req.body || {};
+        return this.premiumPhoneStep(res, 'premiumPhoneEmailVerify', () => premiumPhoneChange.verifyEmail(req.user_id, body.key, body.code));
+    }
+
     async premiumPhoneSend(req, res) {
-        return this.premiumPhoneStep(res, 'premiumPhoneSend', () => premiumPhoneChange.start(req.user_id, req.body && req.body.phone, req));
+        const body = req.body || {};
+        return this.premiumPhoneStep(res, 'premiumPhoneSend', () => premiumPhoneChange.sendPhone(req.user_id, body.key, body.phone, req));
     }
 
     async premiumPhoneResend(req, res) {
@@ -958,7 +969,7 @@ class UserController {
 
     async premiumPhoneConfirm(req, res) {
         const body = req.body || {};
-        return this.premiumPhoneStep(res, 'premiumPhoneConfirm', () => premiumPhoneChange.confirm(req.user_id, body.key, body.emailCode, body.phoneCode));
+        return this.premiumPhoneStep(res, 'premiumPhoneConfirm', () => premiumPhoneChange.confirm(req.user_id, body.key, body.code));
     }
 
     async premiumPhoneStep(res, name, run) {
