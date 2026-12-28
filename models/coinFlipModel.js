@@ -665,6 +665,35 @@ class CoinFlipModel {
         }
     }
 
+    // Every still-open match from the last two calendar days, oldest first. The caller
+    // decides from ONE clock reading which of them are due, so nothing is picked by two
+    // different readings. Matches older than that are left alone on purpose: they are
+    // old leftovers that someone has to look at by hand, not something to refund blindly.
+    static async getOpenMatchesSince(sinceDate) {
+        const query = `
+            SELECT * FROM tbl_upcoming_match_coinflip
+            WHERE status = 1 AND match_date >= ?
+            ORDER BY id ASC
+        `;
+        const [rows] = await logQuery(
+            'getOpenMatchesSince',
+            query,
+            [sinceDate],
+            () => db.promise().query(query, [sinceDate])
+        );
+        return rows;
+    }
+
+    // The money tables cannot roll back, so when paying stops partway the match is put
+    // back to open WITH its result kept: the next run pays only the winners not paid yet
+    // (every payout row is guarded against repeats) and never draws a second result.
+    static async reopenMatchForRetry(matchId, connection) {
+        await exec(connection).query(
+            `UPDATE tbl_upcoming_match_coinflip SET status = 1 WHERE id = ? AND status = 2`,
+            [matchId]
+        );
+    }
+
     static async updateMatchResult(matchId, result, connection) {
         const query = `
             UPDATE tbl_upcoming_match_coinflip
