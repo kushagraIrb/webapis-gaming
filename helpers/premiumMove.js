@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const moment = require('moment-timezone');
 const db = require('../config/database');
 
 // The Premium link carries a signed pass saying which user was sent, valid for 30 minutes, so Premium's
@@ -15,7 +16,9 @@ function premiumLink(userId) {
 }
 
 // A user promoted to Premium has a row in tbl_premium_move (made by the admin API, which also does the moving):
-//   waiting  plays here as normal; each request is noted, because the move only starts once the user is away
+//   offered  plays here as normal; the site shows him the Premium popup (see offerFor) until he agrees
+//   waiting  plays here as normal; each request is noted, because the move only starts once the user is away.
+//            A user who agreed in the popup (accepted_at set) was logged out then and can't log in until it is done
 //   moving   the account is frozen for a few minutes while it is copied
 //   done     the account lives in Premium: no session, every login answers with the Premium address
 // Any other status, or no row, changes nothing. Until the admin API's migration has been run the table does not
@@ -33,8 +36,11 @@ async function tableReady() {
 }
 
 async function readStatus(userId) {
-    const [rows] = await db.promise().query('SELECT status FROM tbl_premium_move WHERE user_id = ?', [userId]);
-    return rows.length ? rows[0].status : null;
+    const [rows] = await db.promise().query('SELECT status, accepted_at FROM tbl_premium_move WHERE user_id = ?', [userId]);
+    if (!rows.length) return null;
+    // Agreed and logged out: for him the move has started, whatever is still left to settle.
+    if (rows[0].status === 'waiting' && rows[0].accepted_at) return 'moving';
+    return rows[0].status;
 }
 
 // Notes that the user is here. Returns false when the move has just started and it is too late for that.
@@ -115,4 +121,140 @@ async function touchMany(userIds) {
     );
 }
 
-module.exports = { blockFor, assertCanLogin, errorBody, touchMany, premiumLink };
+// ---- The popup that asks a user marked Premium to move ----
+
+// Shown again this long after he closes it.
+const OFFER_SNOOZE_DAYS = 7;
+
+// Same checks as the admin API's openActivity (models/premiumMoveModel.js): a user with any of these can't move yet.
+const OPEN_ACTIVITY = [
+    ['open bet', `SELECT COUNT(*) AS n FROM tbl_bet b JOIN tbl_upcoming_match m ON m.id = b.match_id
+       WHERE b.user_id = ? AND b.status = 1 AND m.cancel = 1
+         AND NOT EXISTS (SELECT 1 FROM tbl_winner w WHERE w.match_id = b.match_id)`],
+    ['bet still being saved', 'SELECT COUNT(*) AS n FROM tbl_bet WHERE user_id = ? AND processing_flag = 1'],
+    ['open Coin Flip bet', `SELECT COUNT(*) AS n FROM tbl_coin_bet b JOIN tbl_upcoming_match_coinflip m ON m.id = b.match_id
+       WHERE b.user_id = ? AND b.status = 1 AND m.cancel = 1 AND b.bet_date > DATE_SUB(NOW(), INTERVAL 1 DAY)
+         AND NOT EXISTS (SELECT 1 FROM tbl_coin_winner w WHERE w.match_id = b.match_id)`],
+    ['pending deposit', `SELECT COUNT(*) AS n FROM tbl_deposit_list d
+       WHERE d.user_id = ? AND d.deposit_id IS NOT NULL AND d.fake_deposit = 0 AND d.verified = 0
+         AND NOT EXISTS (SELECT 1 FROM tbl_withdrawal w WHERE w.user_id = d.user_id AND w.withdrawal_date > d.approved_date)`],
+    ['pending deposit request', "SELECT COUNT(*) AS n FROM tbl_transaction_request WHERE user_id = ? AND status = 'Pending'"],
+    ['pending withdrawal', "SELECT COUNT(*) AS n FROM tbl_withdrawal WHERE user_id = ? AND status = '0'"],
+    ['pending Match ID request', "SELECT COUNT(*) AS n FROM tbl_match_id_reqs WHERE user_id = ? AND status = 'pending'"],
+    ['pending Match ID transfer', "SELECT COUNT(*) AS n FROM tbl_transfer_requests WHERE user_id = ? AND status = 'pending'"],
+    ['pending Match ID password change', "SELECT COUNT(*) AS n FROM tbl_match_id_password_change_req WHERE user_id = ? AND status = 'pending'"],
+];
+
+async function openActivity(userId) {
+    const found = [];
+    for (const [label, sql] of OPEN_ACTIVITY) {
+        const [[{ n }]] = await db.promise().query(sql, [userId]);
+        if (Number(n) > 0) found.push(`${n} ${label}${Number(n) === 1 ? '' : 's'}`);
+    }
+    return found;
+}
+
+// Same rule as the admin API's loginProblem: Premium logs in only active, verified, unblocked accounts with a
+// 10-digit phone number. Such a user must not be logged out here for a move that would never start.
+async function loginProblem(userId) {
+    const [[user]] = await db.promise().query('SELECT phone, status, ip_status, is_verified FROM tbl_registration WHERE id = ?', [userId]);
+    if (!user) return 'the user was not found';
+    if (!/^\d{10}$/.test(String(user.phone ?? ''))) return 'the phone number is not a valid 10-digit number';
+    if (Number(user.status) !== 1 || Number(user.ip_status) !== 1 || Number(user.is_verified) !== 1) return 'the account is not active';
+    return null;
+}
+
+async function offerBenefits() {
+    try {
+        const [rows] = await db.promise().query('SELECT name, description FROM tbl_premium_offer_benefit ORDER BY sort_order, code');
+        return rows;
+    } catch (error) {
+        if (error.code === 'ER_NO_SUCH_TABLE') return [];
+        throw error;
+    }
+}
+
+async function offeredRow(conn, userId, lock = false) {
+    try {
+        const [rows] = await conn.query(
+            `SELECT user_id, move_id, offer_snooze_until, offer_snooze_until > NOW() AS snoozed FROM tbl_premium_move
+             WHERE user_id = ? AND status = 'offered'${lock ? ' FOR UPDATE' : ''}`,
+            [userId]
+        );
+        return rows[0] || null;
+    } catch (error) {
+        if (error.code === 'ER_BAD_FIELD_ERROR' || error.code === 'ER_NO_SUCH_TABLE') return null; // migration not run yet
+        throw error;
+    }
+}
+
+const logStep = (conn, row, event, detail = null) =>
+    conn.query(
+        // IST, like the admin API's own log entries
+        'INSERT INTO tbl_premium_move_log (user_id, move_id, event, detail, admin_id, created_at) VALUES (?, ?, ?, ?, NULL, ?)',
+        [row.user_id, row.move_id, event, detail, moment().tz('Asia/Kolkata').format('YYYY-MM-DD HH:mm:ss')]
+    );
+
+// Should the popup show now, and with what.
+async function offerFor(userId) {
+    if (!(await tableReady())) return { show: false };
+    const row = await offeredRow(db.promise(), userId);
+    if (!row || Number(row.snoozed) === 1) return { show: false };
+    return { show: true, benefits: await offerBenefits(), snoozeDays: OFFER_SNOOZE_DAYS };
+}
+
+// He closed the popup: ask again in 7 days.
+async function closeOffer(userId) {
+    const conn = db.promise();
+    const row = await offeredRow(conn, userId);
+    if (!row) return { ok: true };
+    await conn.query(
+        `UPDATE tbl_premium_move SET offer_snooze_until = NOW() + INTERVAL ${OFFER_SNOOZE_DAYS} DAY,
+           offer_closed_count = offer_closed_count + 1 WHERE user_id = ? AND status = 'offered'`,
+        [userId]
+    );
+    await logStep(conn, row, 'offer_closed', `Asked again in ${OFFER_SNOOZE_DAYS} days`);
+    return { ok: true };
+}
+
+// He agreed: only when nothing is left open. Then he is logged out here and the admin API moves him shortly after.
+// Answers { ok: true } or { ok: false, message, open } (nothing changed).
+async function acceptOffer(userId) {
+    const promiseDb = db.promise();
+    if (!(await offeredRow(promiseDb, userId))) {
+        return { ok: false, message: 'There is no Premium upgrade waiting for your account.' };
+    }
+    const problem = await loginProblem(userId);
+    if (problem) {
+        return { ok: false, message: 'Your account can not be moved to Premium right now. Please contact support.' };
+    }
+    const open = await openActivity(userId);
+    if (open.length) {
+        return { ok: false, open, message: `You can move to Premium once these are finished: ${open.join(', ')}.` };
+    }
+    const conn = await promiseDb.getConnection();
+    try {
+        await conn.beginTransaction();
+        const row = await offeredRow(conn, userId, true);
+        if (!row) {
+            await conn.rollback();
+            return { ok: false, message: 'There is no Premium upgrade waiting for your account.' };
+        }
+        await conn.query(
+            "UPDATE tbl_premium_move SET status = 'waiting', note = NULL, accepted_at = NOW(), last_seen_at = NOW() WHERE user_id = ? AND status = 'offered'",
+            [userId]
+        );
+        // Logged out here everywhere: the move must not copy an account that is still in use.
+        await conn.query('UPDATE tbl_registration SET session_token = NULL, refresh_token = NULL WHERE id = ?', [userId]);
+        await logStep(conn, row, 'accepted', 'The user agreed in the popup and was logged out');
+        await conn.commit();
+    } catch (error) {
+        await conn.rollback();
+        throw error;
+    } finally {
+        conn.release();
+    }
+    return { ok: true, message: 'Your account is being moved to Premium. This takes a few minutes.' };
+}
+
+module.exports = { blockFor, assertCanLogin, errorBody, touchMany, premiumLink, offerFor, closeOffer, acceptOffer };

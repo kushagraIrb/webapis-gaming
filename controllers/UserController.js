@@ -905,6 +905,35 @@ class UserController {
         }
     }
 
+    // The Premium popup: whether to show it, close it (asked again in 7 days), or agree (logged out, then moved).
+    async premiumOffer(req, res) {
+        try {
+            return res.status(200).send(await premiumMove.offerFor(req.user_id));
+        } catch (error) {
+            logger.error(`Error in premiumOffer: ${error.message}`, { stack: error.stack });
+            return res.status(200).send({ show: false });
+        }
+    }
+
+    async premiumOfferClose(req, res) {
+        try {
+            return res.status(200).send(await premiumMove.closeOffer(req.user_id));
+        } catch (error) {
+            logger.error(`Error in premiumOfferClose: ${error.message}`, { stack: error.stack });
+            return res.status(500).send({ msg: 'Something went wrong. Please try again.' });
+        }
+    }
+
+    async premiumOfferAccept(req, res) {
+        try {
+            const result = await premiumMove.acceptOffer(req.user_id);
+            return res.status(result.ok ? 200 : 409).send({ ...result, msg: result.message });
+        } catch (error) {
+            logger.error(`Error in premiumOfferAccept: ${error.message}`, { stack: error.stack });
+            return res.status(500).send({ msg: 'Something went wrong. Please try again.' });
+        }
+    }
+
     async logout(req, res) {
         try {
             // The logged-in user (from the verified access token) is the one logged out.
