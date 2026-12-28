@@ -35,6 +35,17 @@ router.post('/regenerate-access-token', limits.tokenRefresh, userController.rege
 router.use(authenticateToken);
 
 router.put('/update-name', userController.updateUserName);
+
+// The popup asking a user marked Premium to move (helpers/premiumMove.js)
+router.get('/premium-offer', userController.premiumOffer);
+router.post('/premium-offer/close', userController.premiumOfferClose);
+router.post('/premium-offer/accept', userController.premiumOfferAccept);
+router.post('/premium-offer/check', userController.premiumOfferCheck);
+router.post('/premium-offer/phone/email', limits.accountOtpResend, userController.premiumPhoneEmail.bind(userController));
+router.post('/premium-offer/phone/email/verify', limits.accountOtpPerUser, userController.premiumPhoneEmailVerify.bind(userController));
+router.post('/premium-offer/phone/send', limits.accountOtpResend, userController.premiumPhoneSend.bind(userController));
+router.post('/premium-offer/phone/resend', limits.accountOtpResend, userController.premiumPhoneResend.bind(userController));
+router.post('/premium-offer/phone/confirm', limits.accountOtpPerUser, userController.premiumPhoneConfirm.bind(userController));
 router.post('/details', userController.fetchUserDetailsByJwtToken);
 router.post('/change-password', changePwdValidation, userController.changePassword);
 // router.post('/dashboard', userController.userDashboard);
