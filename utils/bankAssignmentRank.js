@@ -47,4 +47,8 @@ function rankAccounts(accounts, rangeTotal, opts = {}) {
         .map(({ paise, ...rest }) => rest);
 }
 
-module.exports = { rankAccounts };
+// Does `amount` still fit in the account's daily limit? No limit set means there is nothing to exceed.
+const withinLimit = (account, amount) =>
+    account.dailyLimit == null || toPaise(account.dayTotal) + toPaise(amount) <= toPaise(account.dailyLimit);
+
+module.exports = { rankAccounts, withinLimit };

@@ -1,7 +1,7 @@
 const moment = require('moment-timezone');
 const model = require('../models/bankAssignmentModel');
 const depositModel = require('../models/depositModel');
-const { rankAccounts } = require('../utils/bankAssignmentRank');
+const { rankAccounts, withinLimit } = require('../utils/bankAssignmentRank');
 const { logger } = require('../logger');
 const { notifyAdmin } = require('../helpers/notifyAdmin');
 const featureModel = require('../models/featureModel');
@@ -82,8 +82,8 @@ class BankAssignmentService {
         }
     }
 
-    // Can this assignment's account still be used for this amount? A paused account (day limit reached because of
-    // other users) is still fine for a user who already holds it.
+    // Can this assignment's account still be used for this amount? The day limit is not looked at here: a payment that
+    // was already made must still be saved against its account (see keeps() for the limit).
     static async accountUsable(conn, bankId, amount, method = 'upi') {
         const s = await model.getAccountState(conn, bankId);
         if (!s || s.bankStatus !== 1) return { usable: false, reason: 'DISABLED' };
@@ -95,6 +95,15 @@ class BankAssignmentService {
         return { usable: true, universal: false, rangeId: s.rangeId };
     }
 
+    // Does the account the user already holds still have room for this amount? Their own hold is left out, so it does
+    // not count against them. Takes the range lock, like pickAccount.
+    static async keeps(conn, live, rangeId, amount, clock) {
+        await model.lockRange(conn, rangeId);
+        const accounts = await model.rangeAccounts(conn, rangeId, clock.today, clock.now);
+        const mine = accounts.find((a) => a.bankId === live.bank_id);
+        return Boolean(mine && withinLimit({ ...mine, dayTotal: mine.dayTotal - Number(live.amount) }, amount));
+    }
+
     // Choose a new account for a user. Must run inside a transaction (takes the range lock). `tried` accounts are
     // never chosen again. Returns { bankId, universal } or null when nothing at all is usable.
     static async pickAccount(conn, amount, tried, settings, clock) {
@@ -104,7 +113,7 @@ class BankAssignmentService {
             const all = await model.rangeAccounts(conn, range.id, clock.today, clock.now);
             const rangeTotal = all.reduce((s, a) => s + a.dayTotal, 0);
             const usable = all.filter(
-                (a) => !tried.includes(a.bankId) && !(a.dailyLimit != null && a.dayTotal >= a.dailyLimit)
+                (a) => !tried.includes(a.bankId) && withinLimit(a, amount)
             );
             const ranked = rankAccounts(usable, rangeTotal, {
                 balancePercent: settings.balance_percent,
@@ -133,7 +142,7 @@ class BankAssignmentService {
             if (state.dailyLimit != null) {
                 const accounts = await model.rangeAccounts(conn, state.rangeId, clock.today, clock.now);
                 const mine = accounts.find((a) => a.bankId === bankId);
-                if (!mine || mine.dayTotal >= Number(state.dailyLimit)) continue;
+                if (!mine || !withinLimit(mine, amount)) continue;
             }
             out.push(bankId);
         }
@@ -227,7 +236,8 @@ class BankAssignmentService {
             if (live) {
                 const check = await this.accountUsable(conn, live.bank_id, amount);
                 const sameAmount = Number(live.amount) === amount;
-                const reusable = check.usable && (check.universal ? sameAmount : true);
+                const reusable = check.usable
+                    && (check.universal ? sameAmount : await this.keeps(conn, live, check.rangeId, amount, clock));
                 if (reusable) {
                     // keep the same account; the amount held moves to the new amount, the visit is extended
                     await model.touchAssignment(conn, live.id, { now: clock.now, validUntil: clock.validUntil(live.hard_until), amount });
@@ -237,7 +247,7 @@ class BankAssignmentService {
                 // the account can no longer be used for this user: replace it, keep the visit's tried list
                 await model.setAssignmentStatus(conn, live.id, 'REPLACED');
                 carry = { chainId: live.chain_id, tried: parseTried(live.tried_bank_ids), hardUntil: live.hard_until };
-                replacedCode = check.usable || check.reason === 'RANGE_MISMATCH' ? 'AMOUNT_CHANGED' : 'ACCOUNT_CHANGED';
+                replacedCode = !sameAmount && (check.usable || check.reason === 'RANGE_MISMATCH') ? 'AMOUNT_CHANGED' : 'ACCOUNT_CHANGED';
             }
 
             const picked = await this.pickAccount(conn, amount, carry.tried, settings, clock);
@@ -378,7 +388,7 @@ class BankAssignmentService {
                 // read again now that we hold the lock: another user may have taken the last room meanwhile
                 const accounts = await model.rangeAccounts(conn, state.rangeId, clock.today, clock.now);
                 const mine = accounts.find((x) => x.bankId === wanted);
-                if (!mine || mine.dayTotal >= Number(state.dailyLimit)) {
+                if (!mine || !withinLimit(mine, amount)) {
                     throw fail(400, 'ACCOUNT_NOT_AVAILABLE', 'This bank account is not available any more. Please use the account shown.');
                 }
             }
