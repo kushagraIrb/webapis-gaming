@@ -13,6 +13,7 @@ const TotpService = require('../services/totpService');
 const LoginBlock = require('../services/loginBlockService');
 const passwordRules = require('../helpers/passwordRules');
 const premiumMove = require('../helpers/premiumMove');
+const premiumPhoneChange = require('../helpers/premiumPhoneChange');
 const bcrypt = require('bcrypt');
 
 // Registration must not fail after the account exists, so a problem here is only logged.
@@ -908,7 +909,9 @@ class UserController {
     // The Premium popup: whether to show it, close it (asked again in 7 days), or agree (logged out, then moved).
     async premiumOffer(req, res) {
         try {
-            return res.status(200).send(await premiumMove.offerFor(req.user_id));
+            const offer = await premiumMove.offerFor(req.user_id);
+            if (offer.show) offer.phoneChange = await premiumPhoneChange.info(req.user_id);
+            return res.status(200).send(offer);
         } catch (error) {
             logger.error(`Error in premiumOffer: ${error.message}`, { stack: error.stack });
             return res.status(200).send({ show: false });
@@ -931,6 +934,45 @@ class UserController {
         } catch (error) {
             logger.error(`Error in premiumOfferAccept: ${error.message}`, { stack: error.stack });
             return res.status(500).send({ msg: 'Something went wrong. Please try again.' });
+        }
+    }
+
+    async premiumOfferCheck(req, res) {
+        try {
+            const result = await premiumMove.checkOffer(req.user_id);
+            return res.status(result.ok ? 200 : 409).send({ ...result, msg: result.message });
+        } catch (error) {
+            logger.error(`Error in premiumOfferCheck: ${error.message}`, { stack: error.stack });
+            return res.status(500).send({ msg: 'Something went wrong. Please try again.' });
+        }
+    }
+
+    // Phone change in the Premium popup: send codes, send them again, check them. Errors carry their own status.
+    async premiumPhoneSend(req, res) {
+        return this.premiumPhoneStep(res, 'premiumPhoneSend', () => premiumPhoneChange.start(req.user_id, req.body && req.body.phone, req));
+    }
+
+    async premiumPhoneResend(req, res) {
+        return this.premiumPhoneStep(res, 'premiumPhoneResend', () => premiumPhoneChange.resend(req.user_id, req.body && req.body.key, req));
+    }
+
+    async premiumPhoneConfirm(req, res) {
+        const body = req.body || {};
+        return this.premiumPhoneStep(res, 'premiumPhoneConfirm', () => premiumPhoneChange.confirm(req.user_id, body.key, body.emailCode, body.phoneCode));
+    }
+
+    async premiumPhoneStep(res, name, run) {
+        try {
+            const result = await run();
+            return res.status(200).send({ ...result, msg: result.message });
+        } catch (error) {
+            const statusCode = error.statusCode || 500;
+            if (statusCode === 500) {
+                logger.error(`Error in ${name}: ${error.message}`, { stack: error.stack });
+                return res.status(500).send({ msg: 'Something went wrong. Please try again.', message: 'Something went wrong. Please try again.' });
+            }
+            const { statusCode: _s, message, ...extra } = error;
+            return res.status(statusCode).send({ msg: error.message, message: error.message, ...extra });
         }
     }
 

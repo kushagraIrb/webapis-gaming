@@ -217,6 +217,29 @@ async function closeOffer(userId) {
     return { ok: true };
 }
 
+// Writes a step in the move log for a user who has the popup (used by the phone change).
+async function logOfferStep(conn, userId, event, detail) {
+    const row = await offeredRow(conn, userId);
+    if (row) await logStep(conn, row, event, detail);
+}
+
+// Can he agree now? The same checks as acceptOffer, without changing anything, so the screen can tell him about open
+// bets before it asks about his phone number. Answers { ok: true } or { ok: false, message, open }.
+async function checkOffer(userId) {
+    const promiseDb = db.promise();
+    if (!(await offeredRow(promiseDb, userId))) {
+        return { ok: false, message: 'There is no Premium upgrade waiting for your account.' };
+    }
+    if (await loginProblem(userId)) {
+        return { ok: false, message: 'Your account can not be moved to Premium right now. Please contact support.' };
+    }
+    const open = await openActivity(userId);
+    if (open.length) {
+        return { ok: false, open, message: `You can move to Premium once these are finished: ${open.join(', ')}.` };
+    }
+    return { ok: true };
+}
+
 // He agreed: only when nothing is left open. Then he is logged out here and the admin API moves him shortly after.
 // Answers { ok: true } or { ok: false, message, open } (nothing changed).
 async function acceptOffer(userId) {
@@ -257,4 +280,4 @@ async function acceptOffer(userId) {
     return { ok: true, message: 'Your account is being moved to Premium. This takes a few minutes.' };
 }
 
-module.exports = { blockFor, assertCanLogin, errorBody, touchMany, premiumLink, offerFor, closeOffer, acceptOffer };
+module.exports = { blockFor, assertCanLogin, errorBody, touchMany, premiumLink, offerFor, closeOffer, acceptOffer, checkOffer, logOfferStep };
