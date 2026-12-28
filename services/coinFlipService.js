@@ -6,13 +6,19 @@ const moment = require('moment-timezone'); // ✅ SAHI JAGAH: moment ko file ke 
 require("dotenv").config();
 const { RECEIVER_EMAIL } = process.env;
 
+const COIN_FLIP_MIN_ACCOUNT_AGE_DAYS = 7;
+const COIN_FLIP_MIN_APPROVED_DEPOSIT = 5000;
+
 // A user in the "Lose Until Balance 100 or Less" list stops being forced to lose once their balance is this or less.
 const LOSE_UNTIL_BALANCE_LIMIT = 100;
 // How far ahead of its time a match can be and still count as "the match we are waiting
 // for" (they last 30 seconds).
 const WAITING_MATCH_MAX_SECONDS = 60;
-const COIN_FLIP_MIN_ACCOUNT_AGE_DAYS = 7;
-const COIN_FLIP_MIN_APPROVED_DEPOSIT = 5000;
+// The most a settle-and-create call waits for settling before it creates the next match
+// anyway (the game must never stop making matches).
+const SETTLE_WAIT_SECONDS = 10;
+// Open matches later than this are old leftovers, not retried automatically.
+const OVERDUE_LOOKBACK_SECONDS = 30 * 60;
 
 class CoinFlipService {
   static async getEligibility(userId) {
@@ -660,54 +666,104 @@ class CoinFlipService {
         return null;
       }
 
-      const match = await coinFlipModel.getEligibleMatch();
-      if (!match) {
-        return null;
+      // ONE clock reading for the whole call. The "is this match due?" question and the
+      // "is the newest match still waiting?" question inside createGame() both use it, so
+      // a match can never fall between the two (on 22 Dec 2026 a match with 5.0 seconds
+      // to go was "not due" and, a few milliseconds later, "not waiting" -- it was skipped
+      // and its bet was never settled).
+      const now = this._nowIst();
+
+      // Settling runs as its own piece of work so the next match is never held back
+      // longer than SETTLE_WAIT_SECONDS: the game must keep creating a match every
+      // 30 seconds even when one settlement is slow.
+      const work = this._settleOpenMatches(connection, now);
+      let timer;
+      const timedOut = await Promise.race([
+        work.then(() => false, () => false),
+        new Promise((resolve) => { timer = setTimeout(() => resolve(true), SETTLE_WAIT_SECONDS * 1000); }),
+      ]);
+      clearTimeout(timer);
+
+      if (timedOut) {
+        const message = `[coin-flip] Settling took longer than ${SETTLE_WAIT_SECONDS}s -- creating the next match now; the settlement carries on.`;
+        console.warn(message);
+        logger.warn(message);
       }
 
-      // Calls queue for the lock (a burst of overlapping /create-winner requests, as on
-      // 25 Oct 2026); by the time one gets it, an earlier call may already have settled
-      // the finished match and created a new one, which is not due yet and must not be
-      // settled early.
-      if (!this._isMatchDue(match)) {
-        return null;
+      // The next match is created after settling (or after the wait above), still under
+      // the lock, so "settle" and "create" can never interleave between two overlapping
+      // calls.
+      if (thenCreateNext) {
+        await this._createNextMatchSafely(now);
       }
 
-      const settled = await this._settleMatch(match, connection);
-      await this._removeLowBalanceLoseUntilUsers(connection);
-      return settled;
+      // Hold the lock until the settlement has really finished, then report its outcome.
+      return await work;
     } catch (error) {
       throw new Error('Error in settleEligibleMatch: ' + error.message);
     } finally {
       if (lockAcquired) {
-        // The next match is created only after settling has finished, one way or the
-        // other, and still under the lock, so "settle" and "create" can never interleave
-        // between two overlapping calls. If settling failed, that match is abandoned:
-        // the next match is created all the same (the game never stops), and since only
-        // the newest unsettled match is ever settled, nothing retries the failed one.
-        // createGame() itself only refuses while the newest match has not reached its
-        // time yet.
-        if (thenCreateNext) {
-          await this._createNextMatchSafely();
-        }
         await connection.query('SELECT RELEASE_LOCK(?)', [LOCK_NAME]).catch(() => {});
       }
       connection.release();
     }
   }
 
+  // Settles every open match that is due, oldest first, so a match that missed its turn
+  // (an error, a slow run) is picked up again by the next run instead of being forgotten.
+  // A match that keeps failing is retried on every run until it is OVERDUE_LOOKBACK_SECONDS
+  // late; after that it is left for a manual check. Returns the newest { match, result }
+  // settled, or null.
+  static async _settleOpenMatches(connection, now) {
+    const sinceDate = now.clone().subtract(1, 'day').format('YYYY-MM-DD');
+    const openMatches = await coinFlipModel.getOpenMatchesSince(sinceDate);
+
+    let lastSettled = null;
+    let firstError = null;
+
+    for (const match of openMatches) {
+      // Not due yet (the match players are betting on right now): leave it. Matches that
+      // are more than OVERDUE_LOOKBACK_SECONDS late are old leftovers: leave them too.
+      const secondsToGo = this._secondsUntilMatch(match, now);
+      if (!Number.isFinite(secondsToGo) || secondsToGo > 5) continue;
+      if (secondsToGo < -OVERDUE_LOOKBACK_SECONDS) continue;
+
+      try {
+        if (secondsToGo < -5) {
+          const message = `[coin-flip] Retrying match ${match.id}: it is ${Math.round(-secondsToGo)}s past its time and was not settled yet.`;
+          console.warn(message);
+          logger.warn(message);
+        }
+        lastSettled = await this._settleMatch(match, connection);
+      } catch (error) {
+        // _settleMatch has already logged the reason. Remember the first failure and
+        // carry on with the other matches.
+        if (!firstError) firstError = error;
+      }
+    }
+
+    await this._removeLowBalanceLoseUntilUsers(connection);
+
+    if (firstError && !lastSettled) throw firstError;
+    return lastSettled;
+  }
+
   // Decides the result of one finished match and pays its winners. Called with the
   // settlement lock held; rolls back and rethrows on failure.
   static async _settleMatch(match, connection) {
+    let resultSaved = false;
     try {
       await connection.beginTransaction();
 
-      let result = match.result;
+      // A match that already has a result (an earlier run saved it, then paying stopped
+      // partway) keeps that result: drawing a second one could pay both sides.
+      const savedResult = typeof match.final_result === 'string' ? match.final_result.trim() : '';
+      let result = savedResult || match.result;
       // { userId, mode, newCount } when a forced loss was applied this
       // round -- used after payout to decide whether to auto-deactivate.
       let forcedLossInfo = null;
 
-      if (result === 'Automatic') {
+      if (!savedResult && result === 'Automatic') {
         const highestBidder = await coinFlipModel.getHighestBidder(match.id, connection);
 
         // highestBidder.mode is only non-null when the LEFT JOIN matched
@@ -731,6 +787,7 @@ class CoinFlipService {
       }
 
       await coinFlipModel.updateMatchResult(match.id, result, connection);
+      resultSaved = true;
       await this.giveWinnings(match, result, connection);
 
       if (forcedLossInfo) {
@@ -741,6 +798,11 @@ class CoinFlipService {
       return { match, result };
     } catch (error) {
       try { await connection.rollback(); } catch { /* connection may already be broken */ }
+      if (resultSaved) {
+        // Paying stopped partway and the money tables cannot roll back: open the match
+        // again, result kept, so the next run pays the winners that are still unpaid.
+        try { await coinFlipModel.reopenMatchForRetry(match.id); } catch { /* logged below */ }
+      }
       const message = `Service: settleEligibleMatch (match ${match.id}) - ` + error.message;
       console.error(message);
       logger.error(message, { stack: error.stack });
@@ -882,42 +944,51 @@ class CoinFlipService {
   | the same rule createWinner() used before settling. Kept in one place so the check
   | made before settling and the guard made before creating cannot drift apart.
   */
-  static _secondsUntilMatch(match) {
+  static _nowIst() {
+    return moment.tz('Asia/Kolkata');
+  }
+
+  // `now` is the one clock reading a whole settle-and-create call works from. Without it
+  // each call reads the clock itself (callers outside the settlement path).
+  static _secondsUntilMatch(match, now = null) {
     const matchDateTime = moment.tz(
       `${moment(match.match_date).format('YYYY-MM-DD')} ${match.match_time}`,
       'YYYY-MM-DD HH:mm:ss',
       'Asia/Kolkata'
     );
     if (!matchDateTime.isValid()) return NaN;
-    return matchDateTime.diff(moment.tz('Asia/Kolkata'), 'seconds', true);
+    return matchDateTime.diff(now || this._nowIst(), 'seconds', true);
   }
 
-  static _isMatchDue(match, bufferSeconds = 5) {
-    return this._secondsUntilMatch(match) <= bufferSeconds;
+  static _isMatchDue(match, bufferSeconds = 5, now = null) {
+    return this._secondsUntilMatch(match, now) <= bufferSeconds;
   }
 
   // "Waiting" = the match players are betting on right now: its time has not come yet.
   // Only the clock decides, never whether the match was settled, so a match that failed
   // to settle can never hold up the next one; a match with an unreadable time, or one so
   // far ahead that it cannot be a 30-second match, does not count either.
-  static _isMatchWaiting(match, bufferSeconds = 5) {
+  // With the same `now` as _isMatchDue, a match is always exactly one of "due" or
+  // "waiting": the two checks share the same 5-second line and cannot disagree.
+  static _isMatchWaiting(match, bufferSeconds = 5, now = null) {
     if (!match) return false;
-    const secondsToGo = this._secondsUntilMatch(match);
+    const secondsToGo = this._secondsUntilMatch(match, now);
     return secondsToGo > bufferSeconds && secondsToGo <= WAITING_MATCH_MAX_SECONDS;
   }
 
   // createGame() for use from the settlement path: a failure to create must never turn
   // a finished settlement into an error response (same as the old controller code).
-  static async _createNextMatchSafely() {
+  static async _createNextMatchSafely(now = null) {
     try {
-      await this.createGame();
+      await this.createGame(now);
     } catch (err) {
       console.error('❌ createGame failed:', err.message);
     }
   }
 
-  // Create games based on repeatable matches
-  static async createGame() {
+  // Create games based on repeatable matches. `now` is the clock reading shared with the
+  // settlement check (see settleEligibleMatch).
+  static async createGame(now = null) {
     try {
       // Fetch repeatable matches
       const repeatableMatches = await coinFlipModel.getRepeatableMatches();
@@ -936,7 +1007,7 @@ class CoinFlipService {
         // previous match. The only thing that holds a creation back is the newest match
         // still counting down: a burst of overlapping calls would otherwise create one
         // match per call.
-        if (this._isMatchWaiting(latest)) {
+        if (this._isMatchWaiting(latest, 5, now)) {
           console.log(`[coin-flip] Not creating a new match: match ${latest.id} has not reached its time yet.`);
           continue;
         }
