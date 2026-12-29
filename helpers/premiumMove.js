@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const moment = require('moment-timezone');
 const db = require('../config/database');
+const { clientIp, clientBrowser } = require('./clientInfo');
 
 // The Premium link carries a signed pass saying which user was sent, valid for 30 minutes, so Premium's
 // "verify your number" step only accepts that user's own number. Premium checks it with the same
@@ -242,7 +243,7 @@ async function checkOffer(userId) {
 
 // He agreed: only when nothing is left open. Then he is logged out here and the admin API moves him shortly after.
 // Answers { ok: true } or { ok: false, message, open } (nothing changed).
-async function acceptOffer(userId) {
+async function acceptOffer(userId, req) {
     const promiseDb = db.promise();
     if (!(await offeredRow(promiseDb, userId))) {
         return { ok: false, message: 'There is no Premium upgrade waiting for your account.' };
@@ -255,6 +256,9 @@ async function acceptOffer(userId) {
     if (open.length) {
         return { ok: false, open, message: `You can move to Premium once these are finished: ${open.join(', ')}.` };
     }
+    // Proof of consent: when, from which address and on which device he agreed.
+    const ip = req ? clientIp(req) : null;
+    const device = req ? (clientBrowser(req) || '').slice(0, 255) || null : null;
     const conn = await promiseDb.getConnection();
     try {
         await conn.beginTransaction();
@@ -264,12 +268,12 @@ async function acceptOffer(userId) {
             return { ok: false, message: 'There is no Premium upgrade waiting for your account.' };
         }
         await conn.query(
-            "UPDATE tbl_premium_move SET status = 'waiting', note = NULL, accepted_at = NOW(), last_seen_at = NOW() WHERE user_id = ? AND status = 'offered'",
-            [userId]
+            "UPDATE tbl_premium_move SET status = 'waiting', note = NULL, accepted_at = NOW(), accepted_ip = ?, accepted_device = ?, last_seen_at = NOW() WHERE user_id = ? AND status = 'offered'",
+            [ip, device, userId]
         );
         // Logged out here everywhere: the move must not copy an account that is still in use.
         await conn.query('UPDATE tbl_registration SET session_token = NULL, refresh_token = NULL WHERE id = ?', [userId]);
-        await logStep(conn, row, 'accepted', 'The user agreed in the popup and was logged out');
+        await logStep(conn, row, 'accepted', `The user agreed in the popup and was logged out (IP ${ip || 'unknown'})`);
         await conn.commit();
     } catch (error) {
         await conn.rollback();

@@ -929,7 +929,7 @@ class UserController {
 
     async premiumOfferAccept(req, res) {
         try {
-            const result = await premiumMove.acceptOffer(req.user_id);
+            const result = await premiumMove.acceptOffer(req.user_id, req);
             return res.status(result.ok ? 200 : 409).send({ ...result, msg: result.message });
         } catch (error) {
             logger.error(`Error in premiumOfferAccept: ${error.message}`, { stack: error.stack });
