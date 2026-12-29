@@ -27,10 +27,11 @@ const DEFAULT_SETTINGS = {
     // an IMPS account is held by one user at a time; its hold times are separate from UPI's
     imps_assignment_minutes: 30,
     imps_assignment_max_minutes: 120,
-    // added to the wallet with every IMPS deposit
-    imps_bonus_percent: 2.5,
     // IMPS has its own copy of every value it uses, so changing UPI never changes IMPS
-    imps_min_amount: 1000,
+    imps_switch_cooldown_seconds: 2,
+    imps_previous_accounts_shown: 2,
+    imps_alert_users: 10,
+    imps_alert_window_minutes: 60,
     imps_balance_percent: 20,
     imps_min_volume_amount: 50000,
 };
@@ -135,6 +136,7 @@ class BankAssignmentModel {
             dailyLimit: r.dailyLimit == null ? null : Number(r.dailyLimit),
             lastAssignedAt: r.lastAssigned == null ? null : Number(r.lastAssigned),
             dayTotal: (countedBy[r.bankId] || 0) + (heldBy[r.bankId] || 0),
+            counted: countedBy[r.bankId] || 0, // money actually received, without the amounts users are holding
         }));
     }
 
@@ -205,13 +207,12 @@ class BankAssignmentModel {
     }
 
     static async insertAssignment(conn, a) {
-        // an IMPS assignment also takes the account for this user alone (UNIQUE exclusive_bank_id)
         const imps = a.method === 'imps';
         const [result] = await conn.query(
             `INSERT INTO tbl_ba_assignment
-               (user_id, bank_id, amount, source, chain_id, tried_bank_ids, status, shown_at, last_seen_at, valid_until, hard_until, created_at${imps ? ', deposit_method, exclusive_bank_id' : ''})
-             VALUES (?, ?, ?, ?, ?, ?, 'LIVE', ?, ?, ?, ?, ?${imps ? ", 'imps', ?" : ''})`,
-            [a.userId, a.bankId, a.amount, a.source, a.chainId || null, a.tried || null, a.shownAt || null, a.now, a.validUntil, a.hardUntil, a.now, ...(imps ? [a.bankId] : [])]
+               (user_id, bank_id, amount, source, chain_id, tried_bank_ids, status, shown_at, last_seen_at, valid_until, hard_until, created_at${imps ? ', deposit_method' : ''})
+             VALUES (?, ?, ?, ?, ?, ?, 'LIVE', ?, ?, ?, ?, ?${imps ? ", 'imps'" : ''})`,
+            [a.userId, a.bankId, a.amount, a.source, a.chainId || null, a.tried || null, a.shownAt || null, a.now, a.validUntil, a.hardUntil, a.now]
         );
         if (!a.chainId) await conn.query('UPDATE tbl_ba_assignment SET chain_id = id WHERE id = ?', [result.insertId]);
         // milliseconds, so a burst of users within one second still rotates fairly. Stamped now (we hold the locks), not
@@ -253,24 +254,12 @@ class BankAssignmentModel {
         return rows.map((r) => r.bank_id);
     }
 
-    // ── IMPS: one user per account ───────────────────────────────────────────────
+    // ── IMPS ─────────────────────────────────────────────────────────────────────
 
-    // Makes all IMPS selections run one after the other (there are only a few dozen IMPS accounts)
+    // Makes all IMPS selections run one after the other, so each one sees the amounts the earlier ones hold (there are
+    // only a few dozen IMPS accounts). The row is only used as a lock.
     static async lockImps(conn) {
         await conn.query("SELECT setting_key FROM tbl_ba_setting WHERE setting_key = 'imps_bonus_percent' FOR UPDATE");
-    }
-
-    // Frees every account whose holder is done with it: submitted, replaced or out of time
-    static async releaseStaleImpsHolds(conn, now) {
-        await conn.query(
-            `UPDATE tbl_ba_assignment SET status = IF(status = 'LIVE', 'EXPIRED', status), exclusive_bank_id = NULL
-              WHERE exclusive_bank_id > 0 AND (status <> 'LIVE' OR valid_until <= ? OR hard_until <= ?)`,
-            [now, now]
-        );
-    }
-
-    static async releaseImpsHold(conn, assignmentId, status) {
-        await conn.query('UPDATE tbl_ba_assignment SET status = ?, exclusive_bank_id = NULL WHERE id = ?', [status, assignmentId]);
     }
 
     // Has at least one IMPS account been set up to be given to users?
@@ -282,15 +271,6 @@ class BankAssignmentModel {
               WHERE a.role = 'UNIVERSAL' OR (r.status = 1 AND r.deposit_method = 'imps') LIMIT 1`
         );
         return rows.length > 0;
-    }
-
-    // Accounts held by somebody else (call releaseStaleImpsHolds first)
-    static async impsBusyBankIds(conn, userId) {
-        const [rows] = await conn.query(
-            'SELECT exclusive_bank_id AS bankId FROM tbl_ba_assignment WHERE exclusive_bank_id > 0 AND user_id <> ?',
-            [userId]
-        );
-        return rows.map((r) => r.bankId);
     }
 
     // IMPS accounts this user has paid into (deposits that are not fake or rejected), latest payment first

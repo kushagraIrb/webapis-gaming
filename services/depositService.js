@@ -7,6 +7,8 @@ const OcrSettingModel = require('../models/ocrSettingModel');
 const BankAssignmentService = require('./bankAssignmentService');
 const bankAssignmentModel = require('../models/bankAssignmentModel');
 
+const { IMPS_BONUS_PERCENT } = require('../helpers/depositMethod');
+
 class DepositService {
     // Fetch deposit history or count for a user
     static async fetchDepositHistory(userId, page, perPage) {
@@ -398,7 +400,7 @@ class DepositService {
     // none. A failure is logged and never stops the deposit itself from reaching the wallet.
     static async addImpsBonus(depositListId, userId, amount) {
         try {
-            const percent = Number((await bankAssignmentModel.getSettings()).imps_bonus_percent);
+            const percent = IMPS_BONUS_PERCENT;
             const bonus = Math.round((amount * percent) / 100); // to the nearest rupee
             if (!(bonus > 0)) return 0;
             await depositModel.recordImpsBonus({ depositListId, userId, percent, amount: bonus });

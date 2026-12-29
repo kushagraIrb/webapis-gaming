@@ -30,3 +30,7 @@ function resetDepositMethodCache() {
 }
 
 module.exports = { METHODS, hasDepositMethod, methodFilter, resetDepositMethodCache };
+
+// Fixed by the client (not admin settings): the smallest IMPS deposit and the bonus added to every IMPS deposit
+module.exports.IMPS_MIN_AMOUNT = 1000;
+module.exports.IMPS_BONUS_PERCENT = 2.5;

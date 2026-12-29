@@ -3,39 +3,51 @@ const assert = require('node:assert');
 const model = require('../models/bankAssignmentModel');
 const imps = require('../services/impsAssignmentService');
 
-// The choice of an IMPS account, with the database answers replaced. accounts: [bankId, dailyLimit, dayTotal, lastAssignedAt]
-function fake(t, { accounts = [], universal = [], busy = [], used = [] }) {
+// The choice of an IMPS account, with the database answers replaced.
+// accounts: [bankId, dailyLimit, received, heldByOthers]
+function fake(t, { accounts = [], universal = [], used = [] }) {
     t.mock.method(model, 'findRangeForAmount', async () => ({ id: 1 }));
     t.mock.method(model, 'rangeAccounts', async () =>
-        accounts.map(([bankId, dailyLimit, dayTotal, lastAssignedAt = null]) => ({ bankId, dailyLimit, dayTotal, lastAssignedAt })));
+        accounts.map(([bankId, dailyLimit, counted, held = 0]) => ({ bankId, dailyLimit, counted, dayTotal: counted + held, lastAssignedAt: bankId })));
     t.mock.method(model, 'universalAccounts', async () => universal.map((bankId) => ({ bankId, lastAssignedAt: null })));
-    t.mock.method(model, 'impsBusyBankIds', async () => busy);
     t.mock.method(model, 'impsUsedBankIds', async () => used);
 }
-const settings = { imps_balance_percent: 20, imps_min_volume_amount: 50000 };
-const pick = async (amount) => imps.pickAccount({}, 1, amount, settings, {});
+const settings = { imps_balance_percent: 20, imps_min_volume_amount: 0 };
+const pick = (amount, tried = []) => imps.pickAccount({}, 1, amount, tried, settings, {});
 
-test('the account the user paid into last comes first', async (t) => {
-    fake(t, { accounts: [[1, 10000, 0, 1], [2, 10000, 0, 2]], used: [2, 1] });
-    assert.deepStrictEqual(await pick(500), { bankId: 2, universal: false });
+test('an account others are holding is shared while the limit has room', async (t) => {
+    fake(t, { accounts: [[1, 10000, 0, 3000]] });
+    assert.deepStrictEqual(await pick(1000), { bankId: 1, universal: false });
 });
 
-test('an account held by someone else is never chosen, even if the user paid into it', async (t) => {
-    fake(t, { accounts: [[1, 10000, 0, 1], [2, 10000, 0, 2]], used: [2], busy: [2] });
-    assert.strictEqual((await pick(500)).bankId, 1);
+test('the account the user paid into comes first while it has room', async (t) => {
+    fake(t, { accounts: [[1, 10000, 0], [2, 10000, 5000]], used: [2] });
+    assert.strictEqual((await pick(1000)).bankId, 2);
 });
 
-test('the daily limit is strict, and an account without one is not used', async (t) => {
-    fake(t, { accounts: [[1, 1000, 600], [2, null, 0], [3, 1000, 500]] });
-    assert.strictEqual((await pick(500)).bankId, 3);
+test('an account with room is preferred over one that is full only because of holds', async (t) => {
+    fake(t, { accounts: [[1, 5000, 0, 5000], [2, 5000, 4000]], universal: [9] });
+    assert.strictEqual((await pick(1000)).bankId, 2);
 });
 
-test('universal accounts are the last resort, and then nothing', async (t) => {
-    fake(t, { accounts: [[1, 1000, 1000]], universal: [9] });
-    assert.deepStrictEqual(await pick(500), { bankId: 9, universal: true });
+test('holds fill every account: 20% rule on the money received, not the universal account', async (t) => {
+    fake(t, { accounts: [[1, 5000, 3000, 2000], [2, 5000, 1000, 4000]], universal: [9], used: [1] });
+    assert.deepStrictEqual(await pick(1000), { bankId: 2, universal: false });
 });
 
-test('every account busy or full: none', async (t) => {
-    fake(t, { accounts: [[1, 1000, 0]], universal: [9], busy: [1, 9] });
-    assert.strictEqual(await pick(500), null);
+test('every account has received its limit: universal, then nothing', async (t) => {
+    fake(t, { accounts: [[1, 5000, 4500]], universal: [9] });
+    assert.deepStrictEqual(await pick(1000), { bankId: 9, universal: true });
+    assert.strictEqual(await pick(1000, [9]), null);
+});
+
+test('switching never offers an account already tried', async (t) => {
+    fake(t, { accounts: [[1, 5000, 0], [2, 5000, 0]], universal: [9], used: [1] });
+    assert.strictEqual((await pick(1000, [1])).bankId, 2);
+    assert.strictEqual((await pick(1000, [1, 2])).bankId, 9);
+});
+
+test('an account without a limit is not used', async (t) => {
+    fake(t, { accounts: [[1, null, 0]] });
+    assert.strictEqual(await pick(1000), null);
 });

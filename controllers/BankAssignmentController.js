@@ -1,7 +1,8 @@
 const { logger } = require('../logger');
 const bankAssignmentService = require('../services/bankAssignmentService');
+const db = require('../config/database');
 const impsAssignmentService = require('../services/impsAssignmentService');
-const { METHODS } = require('../helpers/depositMethod');
+const { METHODS, IMPS_BONUS_PERCENT, IMPS_MIN_AMOUNT } = require('../helpers/depositMethod');
 const bankAssignmentModel = require('../models/bankAssignmentModel');
 
 // Deposit page, Step 1 and Step 2: which bank account the user is shown, switching it, picking an earlier one.
@@ -14,14 +15,19 @@ function sendError(res, error, what) {
     return res.status(500).send({ status: false, message: 'Something went wrong, please try again.' });
 }
 
+// Switching and picking an earlier account work by the rules of the assignment's own payment method
+async function serviceFor(assignmentId, userId) {
+    const method = await bankAssignmentModel.getAssignmentMethod(db.promise(), assignmentId, userId);
+    return method === METHODS.IMPS ? impsAssignmentService : bankAssignmentService;
+}
+
 class BankAssignmentController {
     // GET /deposit/payment-methods   (which choices the deposit page shows)
     async methods(req, res) {
         try {
             const imps = await impsAssignmentService.offered(req.user_id);
-            const settings = imps ? await bankAssignmentModel.getSettings() : null;
-            const bonus_percent = settings ? Number(settings.imps_bonus_percent) : 0;
-            const min_amount = settings ? Number(settings.imps_min_amount) : 0;
+            const bonus_percent = imps ? IMPS_BONUS_PERCENT : 0;
+            const min_amount = imps ? IMPS_MIN_AMOUNT : 0;
             return res.status(200).send({ status: true, data: { imps, bonus_percent, min_amount } });
         } catch (error) {
             return sendError(res, error, 'methods');
@@ -70,7 +76,8 @@ class BankAssignmentController {
     async select(req, res) {
         try {
             const { assignment_id, bank_id } = req.body || {};
-            const data = await bankAssignmentService.select(req.user_id, Number(assignment_id), bank_id);
+            const service = await serviceFor(Number(assignment_id), req.user_id);
+            const data = await service.select(req.user_id, Number(assignment_id), bank_id);
             return res.status(200).send({ status: true, message: 'Bank account changed', data });
         } catch (error) {
             return sendError(res, error, 'select');
@@ -81,7 +88,8 @@ class BankAssignmentController {
     async switchAccount(req, res) {
         try {
             const { assignment_id, reason } = req.body || {};
-            const data = await bankAssignmentService.switchAccount(req.user_id, Number(assignment_id), reason);
+            const service = await serviceFor(Number(assignment_id), req.user_id);
+            const data = await service.switchAccount(req.user_id, Number(assignment_id), reason);
             return res.status(200).send({ status: true, message: 'Showing a different account', data });
         } catch (error) {
             return sendError(res, error, 'switch');

@@ -480,3 +480,7 @@ class BankAssignmentService {
 BankAssignmentService.FEATURE_KEY = FEATURE_KEY;
 
 module.exports = BankAssignmentService;
+module.exports.parseTried = parseTried;
+module.exports.triedToText = triedToText;
+module.exports.fail = fail;
+module.exports.FMT = FMT;
