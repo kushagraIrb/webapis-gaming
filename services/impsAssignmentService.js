@@ -15,6 +15,9 @@ const db = require('../config/database');
 
 const UNAVAILABLE = 'IMPS is not available right now, please use UPI';
 
+// IMPS is only offered from this amount up (the Make Deposit page shows the same rule, in English and Hindi)
+const IMPS_MIN_AMOUNT = 1000;
+
 const paise = (rupees) => Math.round(Number(rupees) * 100);
 
 function unavailable() {
@@ -104,6 +107,12 @@ class ImpsAssignmentService {
     // is not launched for this user). IMPS never falls back to the old rotation.
     static async assign(userId, rawAmount) {
         const amount = bankAssignmentService.parseAmount(rawAmount);
+        if (amount < IMPS_MIN_AMOUNT) {
+            const err = unavailable();
+            err.statusCode = 400;
+            err.message = 'IMPS is available only for deposits above ₹1,000.';
+            throw err;
+        }
         if (!(await hasDepositMethod(db.promise()))) throw unavailable();
         // REMOVE after retire: feature bank_assignment
         if (!(await featureModel.isLiveForUser(bankAssignmentService.FEATURE_KEY, userId))) throw unavailable();
