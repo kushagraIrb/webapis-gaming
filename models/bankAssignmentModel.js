@@ -28,7 +28,11 @@ const DEFAULT_SETTINGS = {
     imps_assignment_minutes: 30,
     imps_assignment_max_minutes: 120,
     // added to the wallet with every IMPS deposit
-    imps_bonus_percent: 2,
+    imps_bonus_percent: 2.5,
+    // IMPS has its own copy of every value it uses, so changing UPI never changes IMPS
+    imps_min_amount: 1000,
+    imps_balance_percent: 20,
+    imps_min_volume_amount: 50000,
 };
 const SETTINGS_TTL_MS = 60 * 1000;
 let settingsCache = { at: 0, value: DEFAULT_SETTINGS };

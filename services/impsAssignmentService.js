@@ -15,9 +15,6 @@ const db = require('../config/database');
 
 const UNAVAILABLE = 'IMPS is not available right now, please use UPI';
 
-// IMPS is only offered from this amount up (the Make Deposit page shows the same rule, in English and Hindi)
-const IMPS_MIN_AMOUNT = 1000;
-
 const paise = (rupees) => Math.round(Number(rupees) * 100);
 
 function unavailable() {
@@ -57,8 +54,8 @@ class ImpsAssignmentService {
 
         const rangeTotal = accounts.reduce((sum, a) => sum + a.dayTotal, 0);
         const ranked = rankAccounts(usable, rangeTotal, {
-            balancePercent: settings.balance_percent,
-            minVolume: settings.min_volume_amount,
+            balancePercent: settings.imps_balance_percent,
+            minVolume: settings.imps_min_volume_amount,
         });
         if (ranked.length > 0) return { bankId: ranked[0].bankId, universal: false };
 
@@ -107,17 +104,18 @@ class ImpsAssignmentService {
     // is not launched for this user). IMPS never falls back to the old rotation.
     static async assign(userId, rawAmount) {
         const amount = bankAssignmentService.parseAmount(rawAmount);
-        if (amount < IMPS_MIN_AMOUNT) {
+        const settings = await model.getSettings();
+        // the Make Deposit page shows the same rule, in English and Hindi
+        if (amount < settings.imps_min_amount) {
             const err = unavailable();
             err.statusCode = 400;
-            err.message = 'IMPS is available only for deposits above ₹1,000.';
+            err.message = `IMPS is available only for deposits above ₹${settings.imps_min_amount.toLocaleString('en-IN')}.`;
             throw err;
         }
         if (!(await hasDepositMethod(db.promise()))) throw unavailable();
         // REMOVE after retire: feature bank_assignment
         if (!(await featureModel.isLiveForUser(bankAssignmentService.FEATURE_KEY, userId))) throw unavailable();
 
-        const settings = await model.getSettings();
         const clock = bankAssignmentService.impsClock(settings);
 
         const data = await bankAssignmentService.withTransaction(userId, async (conn) => {

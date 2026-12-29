@@ -399,7 +399,7 @@ class DepositService {
     static async addImpsBonus(depositListId, userId, amount) {
         try {
             const percent = Number((await bankAssignmentModel.getSettings()).imps_bonus_percent);
-            const bonus = Math.round(amount * percent) / 100;
+            const bonus = Math.round((amount * percent) / 100); // to the nearest rupee
             if (!(bonus > 0)) return 0;
             await depositModel.recordImpsBonus({ depositListId, userId, percent, amount: bonus });
             return bonus;

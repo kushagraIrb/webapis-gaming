@@ -19,8 +19,10 @@ class BankAssignmentController {
     async methods(req, res) {
         try {
             const imps = await impsAssignmentService.offered(req.user_id);
-            const bonus_percent = imps ? Number((await bankAssignmentModel.getSettings()).imps_bonus_percent) : 0;
-            return res.status(200).send({ status: true, data: { imps, bonus_percent } });
+            const settings = imps ? await bankAssignmentModel.getSettings() : null;
+            const bonus_percent = settings ? Number(settings.imps_bonus_percent) : 0;
+            const min_amount = settings ? Number(settings.imps_min_amount) : 0;
+            return res.status(200).send({ status: true, data: { imps, bonus_percent, min_amount } });
         } catch (error) {
             return sendError(res, error, 'methods');
         }

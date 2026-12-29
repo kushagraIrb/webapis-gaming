@@ -12,7 +12,7 @@ function fake(t, { accounts = [], universal = [], busy = [], used = [] }) {
     t.mock.method(model, 'impsBusyBankIds', async () => busy);
     t.mock.method(model, 'impsUsedBankIds', async () => used);
 }
-const settings = { balance_percent: 20, min_volume_amount: 50000 };
+const settings = { imps_balance_percent: 20, imps_min_volume_amount: 50000 };
 const pick = async (amount) => imps.pickAccount({}, 1, amount, settings, {});
 
 test('the account the user paid into last comes first', async (t) => {
