@@ -125,13 +125,15 @@ async function replaceCode(conn, row) {
     return code;
 }
 
-// What the screen needs to show the choice.
+// What the screen needs: the user's own number to confirm (always shown, even when changing it is off), and
+// whether he may change it. Changing needs a code on the new number, so it is only offered while codes can be
+// delivered (PREMIUM_PHONE_CODE_ON_SCREEN until SMS exists).
 async function info(userId) {
-    if (!isAvailable()) return { available: false };
     const user = await userRow(db.promise(), userId);
     if (!user) return { available: false };
     return {
-        available: true,
+        available: isAvailable(),
+        phone: String(user.phone || ''),
         maskedPhone: maskPhone(user.phone),
         hasEmail: !!String(user.email || '').trim(),
         maskedEmail: user.email ? DeviceTrust.maskEmail(user.email) : null,
