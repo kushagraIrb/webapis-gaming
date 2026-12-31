@@ -124,8 +124,8 @@ async function touchMany(userIds) {
 
 // ---- The popup that asks a user marked Premium to move ----
 
-// Shown again this long after he closes it.
-const OFFER_SNOOZE_DAYS = 7;
+// Shown again this long after he closes it (once a day at most, as agreed in the 28 Dec meeting).
+const OFFER_SNOOZE_DAYS = 1;
 
 // Same checks as the admin API's openActivity (models/premiumMoveModel.js): a user with any of these can't move yet.
 const OPEN_ACTIVITY = [
@@ -196,15 +196,17 @@ const logStep = (conn, row, event, detail = null) =>
         [row.user_id, row.move_id, event, detail, moment().tz('Asia/Kolkata').format('YYYY-MM-DD HH:mm:ss')]
     );
 
-// Should the popup show now, and with what.
+// Should the popup show now, and with what. eligible: he was marked Premium and has not moved yet, so the site shows
+// the "You are eligible for Premium" strip on every page, even on days the popup itself is not shown; the strip can
+// open the popup again.
 async function offerFor(userId) {
-    if (!(await tableReady())) return { show: false };
+    if (!(await tableReady())) return { show: false, eligible: false };
     const row = await offeredRow(db.promise(), userId);
-    if (!row || Number(row.snoozed) === 1) return { show: false };
-    return { show: true, benefits: await offerBenefits(), snoozeDays: OFFER_SNOOZE_DAYS };
+    if (!row) return { show: false, eligible: false };
+    return { show: Number(row.snoozed) !== 1, eligible: true, benefits: await offerBenefits(), snoozeDays: OFFER_SNOOZE_DAYS };
 }
 
-// He closed the popup: ask again in 7 days.
+// He closed the popup: ask again in OFFER_SNOOZE_DAYS.
 async function closeOffer(userId) {
     const conn = db.promise();
     const row = await offeredRow(conn, userId);
@@ -214,7 +216,7 @@ async function closeOffer(userId) {
            offer_closed_count = offer_closed_count + 1 WHERE user_id = ? AND status = 'offered'`,
         [userId]
     );
-    await logStep(conn, row, 'offer_closed', `Asked again in ${OFFER_SNOOZE_DAYS} days`);
+    await logStep(conn, row, 'offer_closed', `Asked again in ${OFFER_SNOOZE_DAYS} day${OFFER_SNOOZE_DAYS === 1 ? '' : 's'}`);
     return { ok: true };
 }
 

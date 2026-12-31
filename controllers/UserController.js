@@ -910,7 +910,7 @@ class UserController {
     async premiumOffer(req, res) {
         try {
             const offer = await premiumMove.offerFor(req.user_id);
-            if (offer.show) offer.phoneChange = await premiumPhoneChange.info(req.user_id);
+            if (offer.eligible) offer.phoneChange = await premiumPhoneChange.info(req.user_id);
             return res.status(200).send(offer);
         } catch (error) {
             logger.error(`Error in premiumOffer: ${error.message}`, { stack: error.stack });
